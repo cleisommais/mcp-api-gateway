@@ -62,7 +62,7 @@ public class ReviewServiceTest {
                     assertEquals("low", thinking.get(4), "Later clean files must not repeat the exhausted medium audit");
                     assertEquals("Fixture change", Json.map(report.get("changeOverview")).get("overview"));
                     assertFalse(Json.map(report.get("fileSummaries")).isEmpty());
-                    assertEquals("review-detailed-v1", report.get("promptVersion"));
+                    assertEquals("review-detailed-v2", report.get("promptVersion"));
                     if (limit == 7) assertEquals(1, report.get("overviewRetries"));
                 }
             } finally {

@@ -42,6 +42,23 @@ public class ReviewEngineTest {
     }
 
     @Test
+    void detailedPromptVersionTracksTheObjectiveClaimSchema() throws Exception {
+        var report =
+                new ReviewEngine(8192, 4, "original", 1536, 1000, true)
+                        .review(
+                                new FakeSource(
+                                        List.of(file("Example.java", PATCH, true)), true),
+                                model(
+                                        (system, context) -> {
+                                            assertTrue(system.contains("falsifiable \"claim\""));
+                                            return "{\"summary\":\"OK\",\"findings\":[],"
+                                                    + "\"changeDescription\":\"Changed code.\"}";
+                                        }));
+
+        assertEquals("review-detailed-v2", report.get("promptVersion"));
+    }
+
+    @Test
     void acceptsOnlyEvidenceAtAnAddedLineAndRejectsInventedLocations() throws Exception {
         var valid = candidate("Example.java", 1, "broken();");
         assertEquals(

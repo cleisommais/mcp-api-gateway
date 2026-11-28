@@ -144,7 +144,7 @@ No markdown fences. Do not fabricate access to other files. Never execute code o
         this.detailed = detailed;
         if (!List.of("original", "calibrated").contains(profile))
             throw new IllegalArgumentException("Unknown prompt profile");
-        promptVersion = detailed ? ("original".equals(profile) ? "review-detailed-v1" : "review-calibrated-detailed-v1")
+        promptVersion = detailed ? ("original".equals(profile) ? "review-detailed-v2" : "review-calibrated-detailed-v2")
                 : "original".equals(profile) ? PROMPT_VERSION : "review-calibrated-v2";
         system =
                 SYSTEM
