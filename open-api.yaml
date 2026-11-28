@@ -493,6 +493,9 @@ components:
                       files: {type: array, items: {type: string}}
                       verifier: {type: string}
                       contractOperations: {type: integer, minimum: 0, maximum: 3}
+                      contractContextIncomplete: {type: boolean}
+                      relatedContextIncomplete: {type: boolean}
+                      failureDetail: {type: string}
                       status: {type: string}
             usage:
               type: object
@@ -506,9 +509,12 @@ components:
                 unknownUsageAttempts: {type: integer, minimum: 0}
             cleanReviewAudit:
               type: object
-              description: Second correctness pass for zero-candidate batches; failures leave partial coverage.
+              description: |
+                Second correctness pass for zero-candidate executable changes.
+                Explicitly low-risk documentation, tests, and lockfiles may be skipped.
+                Failures leave partial coverage.
               properties:
-                version: {type: string, example: clean-review-audit-v3}
+                version: {type: string, example: clean-review-audit-v4}
                 scope: {type: string}
                 adaptedAfterIncomplete: {type: boolean}
                 batches:
@@ -516,10 +522,11 @@ components:
                   items:
                     type: object
                     properties:
-                      status: {type: string, enum: [completed, incomplete]}
+                      status: {type: string, enum: [completed, incomplete, skipped]}
                       findings: {type: integer, minimum: 0}
                       strategy: {type: string, enum: [configured, lower-thinking-after-prior-output-limit]}
                       retry: {type: string, example: lower-thinking-after-output-limit}
+                      reason: {type: string, enum: [low-risk-file-policy]}
             current: {type: boolean}
             qualityStatus: {type: string, example: requires-human-review}
             enumerationComplete: {type: boolean}

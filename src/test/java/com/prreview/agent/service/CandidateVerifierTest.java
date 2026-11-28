@@ -13,6 +13,7 @@ import org.junit.jupiter.api.Test;
 
 import java.util.List;
 import java.util.Map;
+import java.util.Set;
 import java.util.concurrent.atomic.AtomicInteger;
 
 public class CandidateVerifierTest {
@@ -121,6 +122,7 @@ public class CandidateVerifierTest {
         var batch = Json.map(Json.list(Json.map(report.get("verification")).get("batches")).getFirst());
         assertEquals(2, Json.list(batch.get("primaryFindings")).size());
         assertEquals("invalid-primary-evidence; verifier not called", batch.get("status"));
+        assertNotNull(batch.get("failureDetail"));
     }
 
     @Test
@@ -194,6 +196,12 @@ public class CandidateVerifierTest {
                         assertEquals(
                                 PATCH,
                                 Json.map(Json.list(change.get("files")).getFirst()).get("patch"));
+                        var blindCandidate = Json.map(Json.list(payload.get("candidates")).getFirst());
+                        assertEquals(
+                                Set.of("file", "line", "severity", "evidence"),
+                                blindCandidate.keySet());
+                        assertFalse(input.contains("Concrete failure"));
+                        assertTrue(system.contains("Try to falsify"));
                         assertEquals(CandidateVerifier.SCHEMA, schema);
                         seen.incrementAndGet();
                         return new ModelGeneration(decision("supported"), 1, 10, 5);

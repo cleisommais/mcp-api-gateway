@@ -9,13 +9,13 @@ import java.util.ArrayList;
 import java.util.List;
 import java.util.Map;
 
-/** A zero-candidate review needs a second pass over the same complete pinned context. */
+/** Adds a second pass for zero-candidate executable changes. */
 final class CleanReviewAuditor implements ReviewModel {
-    static final String VERSION = "clean-review-audit-v3";
+    static final String VERSION = "clean-review-audit-v4";
     private static final String INSTRUCTION =
             """
 
-Perform an independent correctness audit before concluding this change has no findings.
+Perform a second-pass correctness audit before concluding this change has no findings.
 Trace changed control flow with concrete inputs, including boundary and empty inputs.
 For newly added files, all supplied added lines are introduced code and must be reviewed.
 Check that changed conditions, indexing, arithmetic and interactions preserve valid behavior.
@@ -57,6 +57,12 @@ Use the original exact addedLines mapping for every finding and follow the same 
                 || !(output.get("findings") instanceof List<?> candidates)
                 || !candidates.isEmpty()) return first;
         var audit = new java.util.LinkedHashMap<String, Object>();
+        if (onlyLowRiskFiles(context)) {
+            audit.put("status", "skipped");
+            audit.put("reason", "low-risk-file-policy");
+            batches.add(audit);
+            return first;
+        }
         audit.put("status", "incomplete");
         audit.put("strategy", reducedAfterIncomplete ? "lower-thinking-after-prior-output-limit" : "configured");
         batches.add(audit);
@@ -92,7 +98,49 @@ Use the original exact addedLines mapping for every finding and follow the same 
                         "adaptedAfterIncomplete",
                         reducedAfterIncomplete,
                         "scope",
-                        "Second correctness pass on zero-candidate batches; not a guarantee of no"
-                                + " missed defects"));
+                                "Second correctness pass on zero-candidate executable changes; explicitly"
+                                        + " low-risk documentation, tests, and lockfiles may be skipped;"
+                                        + " not a guarantee of no missed defects"));
+    }
+
+    private static boolean onlyLowRiskFiles(String context) {
+        try {
+            var files = Json.list(Json.object(context).get("files"));
+            return !files.isEmpty()
+                            && files.stream()
+                                    .allMatch(
+                                            value -> {
+                                                Object rawPath = Json.map(value).get("path");
+                                                return rawPath instanceof String path && lowRiskPath(path);
+                                            });
+        } catch (java.io.IOException | IllegalArgumentException malformedContext) {
+            return false;
+        }
+    }
+
+    private static boolean lowRiskPath(String path) {
+        String normalized = path.replace('\\', '/').toLowerCase(java.util.Locale.ROOT);
+        String name = normalized.substring(normalized.lastIndexOf('/') + 1);
+        if (name.endsWith(".md")
+                        || name.endsWith(".mdx")
+                        || name.endsWith(".rst")
+                        || name.endsWith(".adoc")
+                        || normalized.startsWith("docs/")
+                        || normalized.contains("/docs/")) return true;
+        if (normalized.startsWith("test/")
+                        || normalized.startsWith("tests/")
+                        || normalized.startsWith("__tests__/")
+                        || normalized.contains("/test/")
+                        || normalized.contains("/tests/")
+                        || normalized.contains("/__tests__/")
+                        || normalized.contains("/__snapshots__/")
+                        || name.contains(".test.")
+                        || name.contains(".spec.")) return true;
+        return name.equals("package-lock.json")
+                        || name.equals("pnpm-lock.yaml")
+                        || name.equals("yarn.lock")
+                        || name.equals("bun.lockb")
+                        || name.equals("contract.lock.json")
+                        || name.endsWith(".lock");
     }
 }

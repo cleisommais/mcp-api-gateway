@@ -5,39 +5,63 @@ import java.nio.charset.StandardCharsets;
 import java.util.*;
 import java.util.regex.Pattern;
 
-/** Bounded, immutable same-file evidence for verifying claims outside a diff segment. */
+/** Bounded, immutable pinned evidence for verifying candidates outside a diff segment. */
 final class CandidateContext {
     @FunctionalInterface interface Reader { String read(String path) throws Exception; }
     private final Reader reader;
     private final List<String> contracts;
+    private final Set<String> repositoryPaths;
     private final Map<String, String> cache = new HashMap<>();
-    CandidateContext(Reader reader) { this(reader, List.of()); }
-    CandidateContext(Reader reader, List<String> contracts) { this.reader = reader; this.contracts = List.copyOf(contracts); }
+    CandidateContext(Reader reader) { this(reader, List.of(), List.of()); }
+    CandidateContext(Reader reader, List<String> contracts) { this(reader, contracts, List.of()); }
+    CandidateContext(Reader reader, List<String> contracts, List<String> repositoryPaths) {
+        this.reader = reader;
+        this.contracts = List.copyOf(contracts);
+        this.repositoryPaths = Set.copyOf(repositoryPaths);
+    }
 
     String input(String context, List<?> candidates, int budget) throws Exception {
+        return input(context, candidates, budget, candidates);
+    }
+
+    String input(String context, List<?> candidates, int budget, List<?> retrievalHints) throws Exception {
         var payload = new LinkedHashMap<String, Object>();
         payload.put("change", Json.object(context));
         payload.put("candidates", candidates);
         var heads = new LinkedHashMap<String, Object>();
         payload.put("pinnedHeadContext", heads);
+        var relatedContext = new LinkedHashMap<String, Object>();
+        payload.put("pinnedRelatedContext", relatedContext);
         var operations = new ArrayList<Object>();
         payload.put("pinnedContractOperations", operations);
         var hints = new StringBuilder();
-        for (Object item : candidates) {
+        for (Object item : retrievalHints) {
             var finding = Json.map(item);
             hints.append(Json.text(finding, "evidence")).append(' ').append(Json.text(finding, "explanation")).append('\n');
         }
         for (String contract : contracts) {
             try {
-                var paths = Json.map(Json.object(read(contract)).getOrDefault("paths", Map.of()));
+                var document = Json.object(read(contract));
+                var paths = Json.map(document.getOrDefault("paths", Map.of()));
                 for (var path : paths.entrySet()) for (var method : Json.map(path.getValue()).entrySet()) {
                     if (!(method.getValue() instanceof Map<?, ?> operation)
                             || !(operation.get("operationId") instanceof String id) || id.isBlank()) continue;
                     if (!Pattern.compile("(?<![A-Za-z0-9_])" + Pattern.quote(id) + "(?![A-Za-z0-9_])").matcher(hints).find()) continue;
                     if (operations.size() >= 3) break;
-                    var entry = Map.of("file", contract, "path", path.getKey(), "method", method.getKey(), "operation", operation);
+                    var referenceContext = references(operation, document);
+                    var entry = new LinkedHashMap<String, Object>();
+                    entry.put("file", contract);
+                    entry.put("path", path.getKey());
+                    entry.put("method", method.getKey());
+                    entry.put("operation", operation);
+                    entry.put("resolvedReferences", referenceContext.references());
+                    if (!referenceContext.complete()) payload.put("contractContextIncomplete", true);
                     operations.add(entry);
-                    if (!fits(payload, budget)) operations.removeLast();
+                    if (!fits(payload, budget)) {
+                        entry.remove("resolvedReferences");
+                        payload.put("contractContextIncomplete", true);
+                        if (!fits(payload, budget)) operations.removeLast();
+                    }
                 }
             } catch (Exception unavailable) {
                 payload.put("contractContextIncomplete", true);
@@ -62,14 +86,7 @@ final class CandidateContext {
             if (fits(payload, budget)) continue;
             heads.remove(path);
             var symbols = new LinkedHashSet<String>();
-            for (Object related : candidates) {
-                var finding = Json.map(related);
-                if (!path.equals(finding.get("file"))) continue;
-                var evidence = Pattern.compile("[A-Za-z_$][A-Za-z0-9_$]{3,}").matcher(Json.text(finding, "evidence"));
-                while (evidence.find() && symbols.size() < 16) symbols.add(evidence.group());
-                var names = Pattern.compile("[A-Za-z_$][a-z0-9_$]*[A-Z][A-Za-z0-9_$]*").matcher(Json.text(finding, "explanation"));
-                while (names.find() && symbols.size() < 24) symbols.add(names.group());
-            }
+            addRetrievalSymbols(symbols, retrievalHints, path);
             var evidence = new LinkedHashMap<String, Object>();
             var head = new LinkedHashMap<String, Object>();
             head.put("complete", false); head.put("symbols", evidence);
@@ -106,7 +123,171 @@ final class CandidateContext {
             }
             if (!fits(payload, budget)) throw new java.io.IOException("Verification context exceeds the input budget");
         }
+        addImportedDeclarations(payload, relatedContext, candidates, retrievalHints, budget);
         return Json.write(payload);
+    }
+
+    private void addImportedDeclarations(
+            Map<String, Object> payload,
+            Map<String, Object> related,
+            List<?> candidates,
+            List<?> retrievalHints,
+            int budget) throws Exception {
+        var candidatePaths = new HashSet<String>();
+        for (Object value : candidates) candidatePaths.add(Json.text(Json.map(value), "file"));
+        var hints = new StringBuilder();
+        for (Object value : retrievalHints) {
+            var finding = Json.map(value);
+            hints.append(Json.text(finding, "evidence")).append(' ')
+                    .append(Json.text(finding, "explanation")).append('\n');
+        }
+        var attempted = new HashSet<String>();
+        var importPattern = Pattern.compile(
+                "(?m)^\\s*import\\s+([\\s\\S]{1,300}?)\\s+from\\s*['\"]([^'\"]+)['\"]");
+        for (Object value : candidates) {
+            String sourcePath = Json.text(Json.map(value), "file");
+            String source = read(sourcePath);
+            var symbols = new LinkedHashSet<String>();
+            addRetrievalSymbols(symbols, retrievalHints, sourcePath);
+            if (symbols.isEmpty()) continue;
+            var matcher = importPattern.matcher(source);
+            while (matcher.find()) {
+                String clause = matcher.group(1);
+                String specifier = matcher.group(2);
+                if (!importsRelevant(clause, symbols, hints)) continue;
+                if (!specifier.startsWith(".") || related.size() >= 6) {
+                    payload.put("relatedContextIncomplete", true);
+                    continue;
+                }
+                String importedPath = resolveChangedImport(sourcePath, specifier);
+                if (importedPath == null) {
+                    payload.put("relatedContextIncomplete", true);
+                    continue;
+                }
+                if (candidatePaths.contains(importedPath) || !attempted.add(importedPath)) continue;
+                String content = read(importedPath);
+                var excerpts = declarations(content, symbols);
+                if (excerpts.isEmpty()) {
+                    payload.put("relatedContextIncomplete", true);
+                    continue;
+                }
+                related.put(importedPath, Map.of("complete", false, "declarations", excerpts));
+                if (!fits(payload, budget)) {
+                    related.remove(importedPath);
+                    payload.put("relatedContextIncomplete", true);
+                }
+            }
+        }
+    }
+
+    private String resolveChangedImport(String sourcePath, String specifier) {
+        try {
+            var parent = java.nio.file.Path.of(sourcePath).getParent();
+            if (parent == null) return null;
+            String base = parent.resolve(specifier).normalize().toString().replace('\\', '/');
+            if (base.equals("..") || base.startsWith("../")) return null;
+            var candidates = new ArrayList<String>();
+            candidates.add(base);
+            if (!base.matches(".*\\.[A-Za-z0-9]+$")) {
+                for (String extension : List.of(".ts", ".tsx", ".js", ".jsx", ".mjs", ".cjs"))
+                    candidates.add(base + extension);
+                for (String index : List.of("/index.ts", "/index.tsx", "/index.js", "/index.jsx"))
+                    candidates.add(base + index);
+            }
+            return candidates.stream().filter(repositoryPaths::contains).findFirst().orElse(null);
+        } catch (RuntimeException invalidPath) {
+            return null;
+        }
+    }
+
+    private static boolean importsRelevant(String clause, Set<String> symbols, StringBuilder hints) {
+        var names = Pattern.compile("[A-Za-z_$][A-Za-z0-9_$]*").matcher(clause);
+        while (names.find()) {
+            String name = names.group();
+            if (symbols.contains(name)
+                    && Pattern.compile("(?<![A-Za-z0-9_$])" + Pattern.quote(name)
+                            + "(?![A-Za-z0-9_$])").matcher(hints).find()) return true;
+        }
+        return false;
+    }
+
+    private static List<String> declarations(String content, Set<String> symbols) {
+        String[] lines = content.split("\n", -1);
+        var excerpts = new ArrayList<String>();
+        for (String symbol : symbols) {
+            var declaration = Pattern.compile(
+                    "^\\s*(?:export\\s+)?(?:declare\\s+)?(?:abstract\\s+)?(?:async\\s+)?"
+                            + "(?:function|const|let|var|class|interface|type|enum)\\s+"
+                            + Pattern.quote(symbol) + "\\b");
+            for (int index = 0; index < lines.length && excerpts.size() < 8; index++) {
+                if (!declaration.matcher(lines[index]).find()) continue;
+                var text = new StringBuilder();
+                for (int i = Math.max(0, index - 2); i < Math.min(lines.length, index + 18); i++)
+                    text.append(i + 1).append(": ").append(lines[i]).append('\n');
+                excerpts.add(text.toString());
+                break;
+            }
+            if (excerpts.size() >= 8) break;
+        }
+        return excerpts;
+    }
+
+    private static void addRetrievalSymbols(
+            Set<String> symbols, List<?> retrievalHints, String path) {
+        for (Object value : retrievalHints) {
+            var finding = Json.map(value);
+            if (!path.equals(finding.get("file"))) continue;
+            for (String field : List.of("evidence", "explanation")) {
+                var names = Pattern.compile("[A-Za-z_$][A-Za-z0-9_$]{3,}")
+                        .matcher(Json.text(finding, field));
+                while (names.find() && symbols.size() < 24) symbols.add(names.group());
+            }
+        }
+    }
+
+    private record ReferenceContext(List<Object> references, boolean complete) {}
+
+    private static ReferenceContext references(Object operation, Map<String, Object> document) {
+        var found = new ArrayList<Object>();
+        var visited = new HashSet<String>();
+        boolean complete = collectReferences(operation, document, visited, found, 0);
+        return new ReferenceContext(List.copyOf(found), complete);
+    }
+
+    private static boolean collectReferences(
+            Object value, Map<String, Object> document, Set<String> visited, List<Object> found, int depth) {
+        if (depth > 12 || found.size() >= 16) return false;
+        boolean complete = true;
+        if (value instanceof Map<?, ?> map) {
+            Object rawReference = map.get("$ref");
+            if (rawReference instanceof String reference && visited.add(reference)) {
+                Object definition = resolveReference(document, reference);
+                if (definition == null) complete = false;
+                else {
+                    found.add(Map.of("ref", reference, "definition", definition));
+                    complete &= collectReferences(definition, document, visited, found, depth + 1);
+                }
+            }
+            for (var entry : map.entrySet()) {
+                if (!"$ref".equals(entry.getKey()))
+                    complete &= collectReferences(entry.getValue(), document, visited, found, depth + 1);
+            }
+        } else if (value instanceof List<?> list) {
+            for (Object item : list)
+                complete &= collectReferences(item, document, visited, found, depth + 1);
+        }
+        return complete;
+    }
+
+    private static Object resolveReference(Map<String, Object> document, String reference) {
+        if (!reference.startsWith("#/components/")) return null;
+        Object current = document;
+        for (String segment : reference.substring(2).split("/")) {
+            String key = segment.replace("~1", "/").replace("~0", "~");
+            if (!(current instanceof Map<?, ?> map) || !map.containsKey(key)) return null;
+            current = map.get(key);
+        }
+        return current;
     }
 
     private static List<String> locations(String[] lines, SortedSet<Integer> positions, int radius) {

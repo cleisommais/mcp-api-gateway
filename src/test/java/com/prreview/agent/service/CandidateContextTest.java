@@ -21,16 +21,69 @@ class CandidateContextTest {
     }
 
     @Test void includesMatchingPinnedContractBeforeOptionalHeadContext() throws Exception {
-        String contract = Json.write(Map.of("paths", Map.of("/bookings", Map.of("post", Map.of(
-                "operationId", "confirmBooking", "responses", Map.of("200", Map.of("description", "Idempotent replay"),
-                        "201", Map.of("description", "Created")))))));
+        var operationDefinition = Map.of(
+                "operationId", "confirmBooking",
+                "responses", Map.of(
+                        "200", Map.of("$ref", "#/components/responses/Replay"),
+                        "201", Map.of("description", "Created")));
+        var contractDocument = Map.of(
+                "paths", Map.of("/bookings", Map.of("post", operationDefinition)),
+                "components", Map.of(
+                        "responses", Map.of(
+                                "Replay", Map.of(
+                                        "description", "Idempotent replay",
+                                        "content", Map.of(
+                                                "application/json", Map.of(
+                                                        "schema", Map.of(
+                                                                "$ref", "#/components/schemas/BookingResult"))))),
+                        "schemas", Map.of(
+                                "BookingResult", Map.of(
+                                        "type", "object",
+                                        "properties", Map.of("replayed", Map.of("type", "boolean"))))));
+        String contract = Json.write(contractDocument);
         var reader = new CandidateContext(path -> path.equals("contracts/openapi.json") ? contract : "status === 200\n" + "// unrelated\n".repeat(1000),
                 List.of("contracts/openapi.json"));
         String input = reader.input("{}", List.of(Map.of("file", "a.ts", "line", 1, "evidence", "status === 200",
                 "explanation", "confirmBooking expects replay for 201")), 2000);
         assertTrue(input.getBytes(java.nio.charset.StandardCharsets.UTF_8).length <= 2000);
-        var operation = Json.map(Json.map(Json.list(Json.object(input).get("pinnedContractOperations")).getFirst()).get("operation"));
-        assertEquals("Idempotent replay", Json.map(Json.map(operation.get("responses")).get("200")).get("description"));
+        var contractContext = Json.map(Json.list(Json.object(input).get("pinnedContractOperations")).getFirst());
+        var operation = Json.map(contractContext.get("operation"));
+        assertEquals(
+                "#/components/responses/Replay",
+                Json.map(Json.map(operation.get("responses")).get("200")).get("$ref"));
+        assertTrue(contractContext.get("resolvedReferences").toString().contains("Idempotent replay"));
+        assertTrue(input.contains("BookingResult"));
+    }
+
+    @Test void addsRelevantDeclarationsFromChangedRelativeImportsWithoutLeakingNarrative() throws Exception {
+        String source = "import type { SettingsConflictPreview } from './settings-api';\n"
+                + "type Preview = SettingsConflictPreview;\n";
+        String dependency = "export interface SettingsConflictPreview {\n  revision: number;\n}\n";
+        var reader = new CandidateContext(
+                path -> path.equals("src/admin/admin-settings.ts") ? source : dependency,
+                List.of(),
+                List.of("src/admin/settings-api.ts"));
+        var original = Map.<String, Object>of(
+                "file", "src/admin/admin-settings.ts",
+                "line", 2,
+                "evidence", "type Preview = SettingsConflictPreview;",
+                "severity", "HIGH",
+                "explanation", "The SettingsConflictPreview type is undefined");
+        var blind = Map.<String, Object>of(
+                "file", "src/admin/admin-settings.ts",
+                "line", 2,
+                "severity", "HIGH",
+                "evidence", "type Preview = SettingsConflictPreview;");
+
+        String input = reader.input(
+                "{}",
+                List.of(blind),
+                5000,
+                List.of(original));
+        var payload = Json.object(input);
+        assertFalse(input.contains("The SettingsConflictPreview type is undefined"));
+        assertTrue(payload.get("pinnedRelatedContext").toString().contains("revision: number"));
+        assertTrue(payload.get("pinnedRelatedContext").toString().contains("settings-api.ts"));
     }
 
     @Test void includesRemoteDefinitionsWithoutDroppingThePinnedPatchAndCachesReads() throws Exception {

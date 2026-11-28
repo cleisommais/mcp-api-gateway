@@ -282,9 +282,18 @@ public final class ReviewService implements AutoCloseable {
         long started = System.nanoTime();
         var snapshot = source.snapshot();
         expectedFiles = snapshot.expectedFiles();
-        if (verified != null) verified.setSource(path -> source.fileAtCommit(snapshot.headSha(), path),
-                snapshot.files().stream().map(com.prreview.domain.model.FileChange::path)
-                        .filter(path -> path.endsWith("openapi.json")).limit(3).toList());
+        if (verified != null)
+            verified.setSource(
+                    path -> source.fileAtCommit(snapshot.headSha(), path),
+                    snapshot.files().stream()
+                            .map(com.prreview.domain.model.FileChange::path)
+                            .filter(path -> path.endsWith("openapi.json"))
+                            .limit(3)
+                            .toList(),
+                    snapshot.files().stream()
+                            .filter(file -> !"removed".equals(file.status()))
+                            .map(com.prreview.domain.model.FileChange::path)
+                            .toList());
         if (!platform.equals(snapshot.platform()) || !repository.equals(snapshot.repository()))
             throw new SecurityException("Review source is outside the configured data scope");
         var report =
