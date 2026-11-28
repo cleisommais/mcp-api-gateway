@@ -15,6 +15,27 @@ import java.net.URI;
 import java.util.*;
 
 public class GitHubReviewPublisherTest {
+    @Test
+    void listsAllFiftyFourFilesWhenTheCommentFitsThePlatformLimit() {
+        var rich = new LinkedHashMap<String, Object>(report());
+        var files = new ArrayList<Object>();
+        var coverage = new ArrayList<Object>();
+        var summaries = new HashMap<String, Object>();
+        for (int i = 0; i < 54; i++) {
+            String path = "src/file" + i + ".ts";
+            files.add(Map.of("file", path, "change", "modified", "additions", 1, "deletions", 1));
+            coverage.add(Map.of("file", path, "status", "analyzed"));
+            summaries.put(path, List.of("Updates the request validation."));
+        }
+        rich.put("findings", List.of()); rich.put("changedFiles", files);
+        rich.put("coverage", coverage); rich.put("fileSummaries", summaries);
+        rich.put("enumeratedFiles", 54); rich.put("current", true); rich.put("enumerationComplete", true);
+        String body = GitHubReviewPublisher.summary(job(), rich, "marker");
+        assertTrue(body.contains("src/file53.ts"));
+        assertFalse(body.contains("Additional files are listed"));
+        assertTrue(body.length() < 65_536);
+    }
+
     static ReviewJob job() {
         return new ReviewJob(
                 UUID.randomUUID(),
@@ -53,6 +74,43 @@ public class GitHubReviewPublisherTest {
                                 "MEDIUM",
                                 "explanation",
                                 "Incorrect result @someone <img> ![x](https://example.invalid)")));
+    }
+
+    @Test
+    void rendersAssessmentPinnedLocationsAndFileCoverage() {
+        var rich = new LinkedHashMap<>(report());
+        rich.put("current", true);
+        rich.put("enumerationComplete", true);
+        rich.put("platform", "github");
+        rich.put("repository", "owner/repo");
+        rich.put("changeTitle", "Add customer routes");
+        rich.put("changedFiles", List.of(Map.of("file", "Example.java", "change", "modified", "additions", 4, "deletions", 2)));
+        rich.put("coverage", List.of(Map.of("file", "Example.java", "status", "analyzed")));
+        String body = GitHubReviewPublisher.summary(job(), rich, "marker");
+        assertTrue(body.contains("Changes recommended"));
+        assertTrue(body.contains("1 MEDIUM"));
+        assertTrue(body.contains("/blob/" + job().headSha() + "/Example.java#L1"));
+        assertTrue(body.contains("| Example.java | modified | +4 / -2 | analyzed |"));
+        rich.put("status", "partial");
+        assertTrue(GitHubReviewPublisher.summary(job(), rich, "marker").contains("Needs a closer look"));
+    }
+
+    @Test
+    void partialSummaryExplainsCoverageLimitsAndInferenceFailure() {
+        var partial = new LinkedHashMap<>(report());
+        partial.put("status", "partial");
+        partial.put("findings", List.of());
+        partial.put("coverage", List.of(
+                Map.of("status", "pending", "reason", "Review batch limit reached"),
+                Map.of("status", "pending", "reason", "Review batch limit reached"),
+                Map.of("status", "pending", "reason", "Model call or JSON validation failed")));
+        partial.put("errors", List.of("Batch 3: IncompleteGeneration: output limit @someone <x>"));
+        String body = GitHubReviewPublisher.summary(job(), partial, "marker");
+        assertTrue(body.contains("2 file(s): Review batch limit reached"));
+        assertTrue(body.contains("IncompleteGeneration"));
+        assertTrue(body.contains("Do not treat this as a clean review"));
+        assertFalse(body.contains("@someone"));
+        assertFalse(body.contains("<x>"));
     }
 
     @Test

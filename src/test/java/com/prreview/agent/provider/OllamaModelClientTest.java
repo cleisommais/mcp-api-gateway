@@ -40,8 +40,11 @@ public class OllamaModelClientTest {
                 Json.text(Json.map(Json.list(request.get("messages")).getFirst()), "content");
         assertTrue(system.startsWith("policy"));
         assertTrue(
-                system.contains(Json.write(ReviewEngine.SCHEMA)),
+                system.contains(Json.write(request.get("format"))),
                 "The prompt must ground field names as well as sending native format constraints");
+        assertEquals(java.util.List.of("findings", "summary"),
+                new java.util.ArrayList<>(Json.map(Json.map(request.get("format")).get("properties")).keySet()),
+                "Schema order must be stable across JVM processes");
     }
 
     @Test

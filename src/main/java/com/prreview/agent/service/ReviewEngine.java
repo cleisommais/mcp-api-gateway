@@ -95,6 +95,8 @@ No markdown fences. Do not fabricate access to other files. Never execute code o
     private final int byteBudget;
     private final int requestedContext;
     private final int maxBatches;
+    private final int filesPerBatch;
+    private final boolean detailed;
     private final String promptVersion;
     private final String system;
 
@@ -107,6 +109,14 @@ No markdown fences. Do not fabricate access to other files. Never execute code o
     }
 
     public ReviewEngine(int contextTokens, int maxBatches, String profile, int outputTokens) {
+        this(contextTokens, maxBatches, profile, outputTokens, 1000);
+    }
+
+    public ReviewEngine(int contextTokens, int maxBatches, String profile, int outputTokens, int filesPerBatch) {
+        this(contextTokens, maxBatches, profile, outputTokens, filesPerBatch, false);
+    }
+
+    public ReviewEngine(int contextTokens, int maxBatches, String profile, int outputTokens, int filesPerBatch, boolean detailed) {
         if (contextTokens < 4096 || maxBatches < 1 || maxBatches > 100)
             throw new IllegalArgumentException("Invalid review budget");
         // One UTF-8 byte per token is deliberately conservative for English source and Java code.
@@ -116,9 +126,14 @@ No markdown fences. Do not fabricate access to other files. Never execute code o
         if (outputTokens < 128 || outputTokens > 4096 || byteBudget < 512)
             throw new IllegalArgumentException("Output budget leaves insufficient input context");
         this.maxBatches = maxBatches;
+        if (filesPerBatch < 1 || filesPerBatch > 1000)
+            throw new IllegalArgumentException("Invalid files-per-batch budget");
+        this.filesPerBatch = filesPerBatch;
+        this.detailed = detailed;
         if (!List.of("original", "calibrated").contains(profile))
             throw new IllegalArgumentException("Unknown prompt profile");
-        promptVersion = "original".equals(profile) ? PROMPT_VERSION : "review-calibrated-v2";
+        promptVersion = detailed ? ("original".equals(profile) ? "review-detailed-v1" : "review-calibrated-detailed-v1")
+                : "original".equals(profile) ? PROMPT_VERSION : "review-calibrated-v2";
         system =
                 SYSTEM
                         + ("original".equals(profile)
@@ -146,52 +161,74 @@ runtime semantics; a managed-language exception alone is not memory corruption.
         var rejected = new ArrayList<RejectedFinding>();
         var summaries = new ArrayList<String>();
         var errors = new ArrayList<String>();
+        var segmented = new LinkedHashMap<String, Integer>();
+        var descriptions = new LinkedHashMap<String, List<String>>();
+        var contentCache = new HashMap<String, String>();
         long promptTokens = 0, outputTokens = 0, inferenceMillis = 0;
         if (!snapshot.enumerationComplete())
             warnings.add(
                     "File enumeration is incomplete: platform limit or changed file count"
                             + " mismatch");
-        for (var file : snapshot.files()) {
+        // Spend bounded review capacity on executable behavior before documentation.
+        var orderedFiles = new ArrayList<>(snapshot.files());
+        orderedFiles.sort(java.util.Comparator.comparingInt(file -> switch (file.category()) {
+            case "documentation" -> 3;
+            case "test" -> 2;
+            case "configuration" -> 1;
+            default -> 0;
+        }));
+        for (var file : orderedFiles) {
             if ("generated".equals(file.category()))
                 coverage.put(
                         file.path(),
                         new Coverage(file.path(), "excluded", "Generated/lock file policy"));
+            else if (!file.patchComplete() && file.additions() == 0 && file.deletions() == 0
+                    && file.path().toLowerCase(java.util.Locale.ROOT).matches(".*\\.(png|jpe?g|gif|webp|ico)$")) {
+                coverage.put(file.path(), new Coverage(file.path(), "excluded",
+                        "Binary image asset; image content is outside source-code review scope"));
+                descriptions.put(file.path(), List.of("Binary image asset changed; image pixels were not analyzed."));
+            }
             else if (!file.patchComplete())
                 coverage.put(
                         file.path(),
                         new Coverage(
                                 file.path(), "pending", "Missing, binary, or truncated patch"));
-            else pending.add(file);
+            else if (bytes(context(snapshot, List.of(entry(file)))) <= byteBudget) pending.add(file);
+            else {
+                var parts = PatchSegments.split(file.patch(), patch -> {
+                    try {
+                        return bytes(context(snapshot, List.of(entry(withPatch(file, patch)))))
+                                <= byteBudget;
+                    } catch (Exception error) {
+                        throw new IllegalArgumentException("Cannot serialize patch segment", error);
+                    }
+                });
+                if (parts.isEmpty())
+                    coverage.put(file.path(), new Coverage(file.path(), "pending",
+                            "Patch cannot be segmented within the context byte budget; a source line exceeds the budget or the diff is unsupported"));
+                else {
+                    segmented.put(file.path(), parts.size());
+                    warnings.add(file.path() + ": patch split into " + parts.size()
+                            + " segments; interactions across segments may require human review");
+                    for (String part : parts) pending.add(withPatch(file, part));
+                }
+            }
         }
         int batches = 0;
         while (!pending.isEmpty() && batches < maxBatches) {
             var batch = new ArrayList<FileChange>();
             var data = new ArrayList<Map<String, Object>>();
             for (var file : List.copyOf(pending)) {
-                var entry =
-                        Map.<String, Object>of(
-                                "path",
-                                file.path(),
-                                "status",
-                                file.status(),
-                                "patch",
-                                file.patch(),
-                                "addedLines",
-                                addedLines(file.patch()));
+                // One segment per path in a batch keeps evidence validation unambiguous.
+                if (batch.stream().anyMatch(selected -> selected.path().equals(file.path()))) continue;
+                var entry = entry(file);
                 var trial = new ArrayList<>(data);
                 trial.add(entry);
                 if (bytes(context(snapshot, trial)) <= byteBudget) {
                     data.add(entry);
                     batch.add(file);
                     pending.remove(file);
-                } else if (batch.isEmpty()) {
-                    coverage.put(
-                            file.path(),
-                            new Coverage(
-                                    file.path(),
-                                    "pending",
-                                    "Whole patch exceeds the context byte budget"));
-                    pending.remove(file);
+                    if (batch.size() >= filesPerBatch) break;
                 }
             }
             if (batch.isEmpty()) break;
@@ -201,8 +238,9 @@ runtime semantics; a managed-language exception alone is not memory corruption.
             for (int i = 0; i < Math.min(batch.size(), 4); i++) {
                 var file = batch.get(i);
                 if ("removed".equals(file.status())) continue;
+                if ("added".equals(file.status()) && !segmented.containsKey(file.path())) continue;
                 try {
-                    String content = source.fileAtCommit(snapshot.headSha(), file.path());
+                    String content = cachedContent(source, snapshot.headSha(), file.path(), contentCache);
                     var enriched = new LinkedHashMap<>(data.get(i));
                     enriched.put("headContent", content);
                     var trial = new ArrayList<>(data);
@@ -218,6 +256,18 @@ runtime semantics; a managed-language exception alone is not memory corruption.
                             file.path()
                                     + ": extra context unavailable; review uses the patch only");
                 }
+                if (!"added".equals(file.status())) {
+                    try {
+                        var enriched = new LinkedHashMap<>(data.get(i));
+                        enriched.put("baseContent", cachedContent(source, snapshot.baseSha(), file.path(), contentCache));
+                        var trial = new ArrayList<>(data);
+                        trial.set(i, enriched);
+                        if (bytes(context(snapshot, trial)) <= byteBudget) data.set(i, enriched);
+                        else warnings.add(file.path() + ": full base-file context omitted to preserve the patch budget");
+                    } catch (Exception error) {
+                        warnings.add(file.path() + ": base-file context unavailable; before/after comparison uses the patch");
+                    }
+                }
             }
             if (batch.size() > 4)
                 warnings.add(
@@ -226,12 +276,24 @@ runtime semantics; a managed-language exception alone is not memory corruption.
                                 + ": extra full-file reads limited to four; all selected patches"
                                 + " are included");
             try {
-                var generated = model.generate(system, context(snapshot, data), SCHEMA);
+                String instructions = detailed ? system.replace(
+                        "with keys \"summary\" (a brief string) and \"findings\" (an array).",
+                        "with keys \"summary\" (a brief string), \"findings\" (an array), and \"changeDescription\" (a string).")
+                        .replace("A clean change must return {\"summary\":\"No introduced correctness bugs found.\",\"findings\":[]}.",
+                                "For a clean change use summary=No introduced correctness bugs found. and an empty findings array; also supply changeDescription.")
+                        + "\nAlso return changeDescription: describe the supplied file's actual behavioral changes in one or two concrete sentences, even for a clean change. Describe changes neutrally; never include defect allegations, risks, or recommendations in changeDescription. Those belong only in findings. Do not describe unseen code or claim tests were executed. For a partial patch, describe only the supplied segment. A removed definition followed by a renamed definition is not evidence of duplicate keys; establish the actual resulting file before reporting duplication. Test fixtures are not production endpoints: establish an actual failure of the harness before claiming a production security defect. Every finding explanation must state a concrete trigger, expected versus actual behavior, user/operational impact, and a minimal correction grounded in the supplied code. Keep valid exact full-line evidence.\n"
+                        : system;
+                var generated = model.generate(instructions, context(snapshot, data), detailed ? detailedSchema() : SCHEMA);
                 inferenceMillis += generated.durationMillis();
                 promptTokens += generated.promptTokens();
                 outputTokens += generated.outputTokens();
                 var output = Json.object(generated.content());
                 validateRoot(output);
+                if (detailed) {
+                    String description = Json.text(output, "changeDescription");
+                    if (description.isBlank()) throw new IllegalArgumentException("Missing file change description");
+                    for (var file : batch) descriptions.computeIfAbsent(file.path(), ignored -> new ArrayList<>()).add(description);
+                }
                 summaries.add(Json.text(output, "summary"));
                 var selected = new HashMap<String, Map<Integer, String>>();
                 for (var file : batch) selected.put(file.path(), addedLines(file.patch()));
@@ -256,14 +318,16 @@ runtime semantics; a managed-language exception alone is not memory corruption.
                     }
                 }
                 for (var file : batch)
-                    coverage.put(
+                    mergeCoverage(coverage,
                             file.path(),
                             new Coverage(
                                     file.path(),
                                     invalid ? "partial" : "analyzed",
                                     invalid
                                             ? "Batch contained rejected model output"
-                                            : "Complete patch supplied; output validated"));
+                                            : segmented.containsKey(file.path())
+                                                    ? "All patch segments supplied separately; output validated"
+                                                    : "Complete patch supplied; output validated"));
             } catch (Exception error) {
                 errors.add(
                         "Batch "
@@ -273,7 +337,7 @@ runtime semantics; a managed-language exception alone is not memory corruption.
                                 + ": "
                                 + error.getMessage());
                 for (var file : batch)
-                    coverage.put(
+                    mergeCoverage(coverage,
                             file.path(),
                             new Coverage(
                                     file.path(),
@@ -282,7 +346,7 @@ runtime semantics; a managed-language exception alone is not memory corruption.
             }
         }
         for (var file : pending)
-            coverage.put(
+            mergeCoverage(coverage,
                     file.path(),
                     new Coverage(file.path(), "pending", "Review batch limit reached"));
         boolean current;
@@ -301,6 +365,11 @@ runtime semantics; a managed-language exception alone is not memory corruption.
                                                         .contains(item.status()));
         var report = new LinkedHashMap<String, Object>();
         report.put("reportVersion", "review-v1");
+        report.put("engineVersion", "review-engine-v3");
+        report.put("changeTitle", clip(snapshot.title(), 160));
+        report.put("changedFiles", snapshot.files().stream().map(file -> Map.of(
+                "file", file.path(), "change", file.status(), "additions", file.additions(),
+                "deletions", file.deletions(), "category", file.category())).toList());
         report.put("promptVersion", promptVersion);
         report.put("schemaVersion", "findings-v1");
         report.put("platform", snapshot.platform());
@@ -327,6 +396,17 @@ runtime semantics; a managed-language exception alone is not memory corruption.
         report.put("rejectedFindings", rejected);
         report.put("warnings", warnings);
         report.put("errors", errors);
+        report.put("patchSegments", segmented);
+        report.put("fileSummaries", descriptions);
+        var fileReviews = new LinkedHashMap<String, Object>();
+        for (var file : snapshot.files()) {
+            var fileFindings = findings.stream().filter(finding -> file.path().equals(finding.file())).toList();
+            fileReviews.put(file.path(), Map.of("coverage", coverage.get(file.path()),
+                    "severity", highestSeverity(fileFindings), "findings", fileFindings,
+                    "descriptions", descriptions.getOrDefault(file.path(), List.of())));
+        }
+        report.put("fileReviews", fileReviews);
+        report.put("overallSeverity", highestSeverity(findings));
         report.put(
                 "usage",
                 Map.of(
@@ -351,6 +431,37 @@ runtime semantics; a managed-language exception alone is not memory corruption.
                         "conservative one UTF-8 byte per token for change context;"
                                 + " system/schema/output reserved separately"));
         return report;
+    }
+
+    private static FileChange withPatch(FileChange file, String patch) {
+        return new FileChange(file.path(), file.status(), patch, true,
+                file.additions(), file.deletions(), file.category());
+    }
+
+    static String highestSeverity(List<Finding> findings) {
+        var levels = List.of("NONE", "LOW", "MEDIUM", "HIGH", "CRITICAL");
+        return findings.stream().map(Finding::severity)
+                .max(java.util.Comparator.comparingInt(levels::indexOf)).orElse("NONE");
+    }
+
+    private static String cachedContent(ChangeSource source, String sha, String path, Map<String, String> cache) throws Exception {
+        String key = sha + ":" + path;
+        if (!cache.containsKey(key)) cache.put(key, source.fileAtCommit(sha, path));
+        return cache.get(key);
+    }
+
+    private static Map<String, Object> entry(FileChange file) {
+        return Map.of("path", file.path(), "status", file.status(),
+                "patch", file.patch(), "addedLines", addedLines(file.patch()));
+    }
+
+    private static void mergeCoverage(Map<String, Coverage> coverage, String path, Coverage next) {
+        // A successful later segment must never hide a failed or unreviewed earlier segment.
+        coverage.merge(path, next, (previous, current) -> {
+            var order = List.of("analyzed", "partial", "pending");
+            return order.indexOf(previous.status()) > order.indexOf(current.status())
+                    ? previous : current;
+        });
     }
 
     private static String context(ChangeSnapshot snapshot, List<Map<String, Object>> files)
@@ -383,11 +494,28 @@ runtime semantics; a managed-language exception alone is not memory corruption.
     }
 
     static void validateRoot(Map<String, Object> output) {
-        if (!output.keySet().equals(Set.of("summary", "findings"))
+        if (!(output.keySet().equals(Set.of("summary", "findings"))
+                        || output.keySet().equals(Set.of("summary", "findings", "changeDescription")))
                 || Json.text(output, "summary").length() > 4000
+                || controlText(Json.text(output, "summary"))
+                || (output.containsKey("changeDescription") && Json.text(output, "changeDescription").length() > 1500)
+                || (output.containsKey("changeDescription") && controlText(Json.text(output, "changeDescription")))
                 || Json.list(output.get("findings")).size() > 20)
             throw new IllegalArgumentException(
                     "Invalid review response schema; fields=" + output.keySet());
+    }
+
+    static boolean controlText(String text) {
+        return text.contains("<|") || text.contains("</think>") || text.contains("<think>");
+    }
+
+    private static Map<String, Object> detailedSchema() {
+        var schema = new LinkedHashMap<>(SCHEMA);
+        var properties = new LinkedHashMap<>(Json.map(SCHEMA.get("properties")));
+        properties.put("changeDescription", Map.of("type", "string", "minLength", 1, "maxLength", 1500));
+        schema.put("properties", properties);
+        schema.put("required", List.of("summary", "findings", "changeDescription"));
+        return schema;
     }
 
     static Finding validateFinding(
@@ -410,6 +538,7 @@ runtime semantics; a managed-language exception alone is not memory corruption.
         String explanation = Json.text(value, "explanation");
         if (!Set.of("LOW", "MEDIUM", "HIGH", "CRITICAL").contains(severity)
                 || explanation.isBlank()
+                || controlText(explanation)
                 || explanation.length() > 4000)
             throw new IllegalArgumentException("Invalid severity or explanation");
         return new Finding(path, line, severity, explanation, evidence);

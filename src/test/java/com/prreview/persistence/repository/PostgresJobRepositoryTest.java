@@ -50,6 +50,20 @@ public class PostgresJobRepositoryTest {
     }
 
     @Test
+    void persistsProgressOnlyForTheActiveLeaseAndClearsItOnReanalysis() throws Exception {
+        var id = store.enqueue(GitHubFixture.event()).jobId();
+        assertNull(store.progress(id));
+        store.claim("owner", 90);
+        store.saveProgress(id, "owner", "{\"role\":\"primary\",\"files\":[\"A.java\"]}");
+        assertTrue(store.progress(id).contains("A.java"));
+        assertThrows(IllegalStateException.class, () -> store.saveProgress(id, "other", "{}"));
+        store.saveReport(id, "owner", "{}");
+        store.finish(id, "owner", "partial", null, null);
+        assertEquals(1, store.reanalyze(id));
+        assertNull(store.progress(id));
+    }
+
+    @Test
     void reanalysisPreservesCommentIdentityAndCannotStealActiveWork() throws Exception {
         var id = store.enqueue(GitHubFixture.event()).jobId();
         assertEquals(0, store.reanalyze(id));

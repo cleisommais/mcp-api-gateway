@@ -2,6 +2,39 @@
 
 Java 21 service that reviews GitHub and Bitbucket Cloud pull requests and GitLab merge requests, then publishes a summary comment with file, line and severity. Saved reports include exact code evidence. PostgreSQL holds the queue; Ollama runs inference locally. [Architecture](architecture.md) covers requirements, security, code entrypoints and the database. [open-api.yaml](open-api.yaml) defines the HTTP contract. [Plan](plan.md) lists remaining work.
 
+## How the orchestrator works
+
+The application controls the review loop. It pins the PR's base/head commits and destination branch, enumerates the files, and builds one bounded file/segment input at a time. The model cannot choose tools, execute PR code, publish results or approve a merge.
+
+```mermaid
+flowchart TD
+    Request[API or authenticated webhook] --> Queue[(Durable job queue)]
+    Queue --> Snapshot[Revalidate pinned snapshot]
+    Snapshot --> Plan[Order files and split large patches]
+    Plan --> Loop[Review next bounded segment]
+    Loop --> Audit[Audit zero-candidate output]
+    Audit --> Verify[Verify candidates when enabled]
+    Verify --> Map[Merge results by file]
+    Map -->|More work| Loop
+    Map -->|Finished or budget exhausted| Summary[Synthesize PR summary]
+    Summary --> Publish[Reconcile comments and complete check]
+```
+
+1. Persist and deduplicate an eligible open, non-draft snapshot. The worker claims it with a renewable lease and starts the GitHub check when enabled.
+2. Prioritize code, then configuration, tests and documentation. New files supply their added patch; modified files supply the before/after diff, supplemented with immutable file contents when they fit.
+3. Split large patches without dropping changed lines. Preserve added-line coordinates and nearby overlap; pack small adjacent hunks into the same bounded input.
+4. Run the primary review. Malformed JSON gets at most one same-role retry; invalid evidence is still rejected. Zero-candidate output receives a separate correctness audit. Every model call, retry and verification shares the call/deadline budget.
+5. In verified mode, check proposed findings against the patch and pinned head context. Prefer actual definitions over earlier symbol references. Withhold unsupported candidates and preserve disagreements in the report.
+6. Merge accepted findings, behavioral descriptions and coverage into `fileReviews`. Each file and the PR receive the highest accepted severity; incomplete coverage is tracked separately.
+7. Synthesize the behavioral overview and change bullets. Invalid overview JSON/content gets one retry. Failed synthesis remains explicit; internal model control text is not published as prose.
+8. Save the report, reconcile the owned summary and inline comments, finish the check, then record the terminal job state. A changed snapshot cannot receive a passing current review.
+
+The [architecture's loop and sequence diagrams](architecture.md#detailed-review-orchestrator) document branch conditions, budgets, data maps, publication order and recovery. The loop is bounded, not an autonomous recursive agent. One worker/model inference is active by default; queued jobs wait their turn. More files and additional passes can take several minutes or longer.
+
+`GET /api/reviews/{jobId}` returns nullable `progress` independently of the final `report`. Progress identifies the model role, current files, call state/counters and last activity, without code or prompts. Counters count model requests rather than files, and a returned response can still fail validation. A running job can have a null report until analysis ends. Progress is not a per-file resume checkpoint: an interrupted analysis restarts after lease recovery. A duplicate POST reuses the snapshot job; explicit administrative `reanalyze` is required to recompute a terminal result.
+
+Job state and merge outcome are different. `succeeded` means a complete analysis was published; HIGH/CRITICAL findings can still fail `MCP PR review`. Partial coverage, rejected evidence, verification disagreement and model errors fail the check. LOW/MEDIUM findings remain recommendations. Branch protection must require this App's check to enforce merge policy. No review result proves that the code is correct.
+
 ## Start locally
 
 For the temporary Oracle VPS deployment with GPT, PostgreSQL and reactive callbacks, see
@@ -75,9 +108,26 @@ For a GitHub App: Settings -> Developer settings -> GitHub Apps -> create/select
 
 For Bitbucket Cloud, create scoped [API tokens](https://support.atlassian.com/bitbucket-cloud/docs/using-api-tokens/) for an account with access to the private repository. Put the account email in `.env` as `BITBUCKET_EMAIL` and the tokens in the files above. The client uses email/token Basic authentication when an email is configured, otherwise Bearer authentication. Keep the MCP token limited to reads; only the worker receives the publication token. Repository metadata alone is insufficient: missing pull-request read scope returns HTTP 403. Restart/recreate services after changing credentials. [Bitbucket details](docs/bitbucket-platform.md) describe retrieval, publication and validation limits.
 
-`config/repositories.json` controls allowed repositories and queue repository IDs. Source and destination branch names never filter a PR review. `config/gateway.json` independently controls MCP routing and repository access. Update both when adding a repository. Bitbucket uses UUIDs remotely; its positive numeric `id` here is a local queue key, unique among configured Bitbucket repositories. The checked-in Bitbucket entry uses `id: 1`, `cleisommais/pr-test-repo` with no branch-name restriction. The checked-in configuration targets the owner's public/private test repositories.
+`config/repositories.json` controls allowed repositories and queue repository IDs. Source and destination branch names never filter a PR review. `config/gateway.json` independently controls MCP routing and repository access. Update both when adding a repository. Bitbucket uses UUIDs remotely; its positive numeric `id` here is a local queue key, unique among configured Bitbucket repositories. The current configuration targets the three management-massage GitHub repositories listed below.
 
 ## Run a review
+
+The current `config/repositories.json` and `config/gateway.json` allow these three
+private GitHub repositories: `cleisommais/management-massage-api-gateway`,
+`cleisommais/management-massage-service` and `cleisommais/management-massage-ui`.
+Install the configured GitHub App on all three with Contents read and Pull requests
+read/write. Set `GITHUB_APP_ID` and `GITHUB_INSTALLATION_ID` in `.env` and place its
+private key in `secrets/github-app.pem`; OAuth Client ID/Client Secret are not used.
+Recreate the services after changing credentials. For manual-only local use, leave
+the App webhook inactive and do not start the optional tunnel.
+
+For Postman, import [the local review collection](config/local-reviews.postman_collection.json).
+Set collection variable `apiToken` to the contents of `secrets/api-token`, set
+`prNumber` to an open, non-draft PR, and send the request for its repository.
+The response saves `jobId` for the status request. Each request targets one PR in
+one repository and causes the worker to publish/update a summary comment.
+The fixture commands below are historical examples; their repositories must be
+explicitly configured again before running fixture campaigns.
 
 Windows PowerShell:
 
@@ -186,9 +236,27 @@ The previously recorded automated baseline passed **134 Java tests, zero skipped
 
 [Live iterative review evidence](docs/evaluation/lifecycle/README.md) records **20 accepted real revisions** across public/private GitHub, GitLab and Bitbucket: bug, unrelated commit, fix, regression and final fix on each target. Actual remote comments were read back and retained one summary identity per PR/MR. Earlier failures and corrections are preserved. This acceptance run used real platform/model responses, not mock tests. Webhook configuration was left unchanged; reviews were triggered through the review API (the first public GitHub review used signed replay).
 
-Zero-candidate batches receive a second correctness pass before producing a clean result. Local audit defaults are `CLEAN_AUDIT_THINK=medium`, `CLEAN_AUDIT_CONTEXT_LENGTH=16384` and `CLEAN_AUDIT_OUTPUT_TOKENS=8192`. It shares the normal provider, call/deadline and external-cost controls. Audit failure produces partial coverage. This adds one inference call per zero-candidate batch and does not guarantee that all defects are found.
+## Detailed review budgets and publication
 
-Current live validation uses one fresh local analysis and one fresh GPT API analysis for each of 14 PRs/MRs across public GitHub, private GitHub, GitLab and Bitbucket. Both providers use the same verified prompt and commit pairs. [Current results](docs/evaluation/current/README.md) separate defect/clean checks, strict severity grading and publication/read-back. Raw current reports are under `reports/current/`; superseded reports were backed up under ignored `reports/archive/` and removed from the active result tables. These synthetic fixtures do not establish general model accuracy.
+[Detailed live GitHub validation](docs/evaluation/detailed/README.md) records the three management-massage PRs, release profile, real publication checks and failures retained during development.
+
+Zero-candidate batches receive a second correctness pass before producing a clean result. Local audit defaults are `CLEAN_AUDIT_THINK=medium`, `CLEAN_AUDIT_CONTEXT_LENGTH=32768` and `CLEAN_AUDIT_OUTPUT_TOKENS=8192`. An Ollama audit that reaches its output limit gets one retry with `think=low`, unless the audit already uses `low`. After that first output-limit event, `clean-review-audit-v3` uses the lower-thinking audit for the remaining clean batches in that review; the report records the adaptation. The retry uses the same model, schema, pinned input and shared call/deadline limits; both attempts count toward usage. A failed retry produces partial coverage. This adds one inference call per zero-candidate batch, with at most one initial retry, and does not guarantee that all defects are found.
+
+The coverage update (`engineVersion=review-engine-v3`) defaults to a 16,384-token primary context, one file per batch, 100 batches, 300 model calls and a 3,600-second total inference deadline. These controls are passed to the worker by Compose and can be overridden in `.env`, including `REVIEW_FILES_PER_BATCH` for explicit grouping experiments. The conservative context estimator reserves output/instruction capacity and counts serialized UTF-8 input bytes, including the added-line evidence mapping; the default input budget is 11,288 bytes. This is deliberately smaller than the runtime token window. Reviews can take longer and use more memory than the previous 8,192-token/four-batch configuration. Single-file calls prioritize coverage and do not imply a comprehensive cross-file dependency analysis.
+
+Patches exceeding one input budget are split at diff lines, retaining original line coordinates and up to three lines of overlap. Adjacent hunks and slices are packed back into bounded contexts, so a 26-hunk file does not imply 26 model calls. Code is queued before configuration, tests and documentation. A file is analyzed only after all its segments produce validated output; failures and unreviewed tails keep coverage incomplete. `patchSegments` and warnings disclose split files because cross-segment interactions may be missed. Unsupported diffs, individual lines exceeding the budget, binary/truncated platform patches, and exhausted budgets remain pending. Published comments group the pending reasons and include the first three inference/validation errors.
+
+Set `APP_IMAGE_TAG` in `.env` to keep a named local build, then run `docker compose up -d --build --wait mcp-gateway api-gateway agent-worker`. Manual requests for the same pinned PR snapshot are deduplicated; a new commit creates a fresh review job. To explicitly recompute a terminal job at the same snapshot, first save its API result, then run `docker compose exec -T agent-worker java -cp '/app/mcp-api-gateway.jar:/app/lib/*' com.prreview.tools.QueueAdminCli reanalyze JOB_UUID`. Reanalysis replaces that job's saved report and updates its existing bot comment. Jobs not explicitly reanalyzed retain their historical results.
+
+Ollama receives the same recursively ordered schema in its prompt and native format constraint, making schema serialization stable across JVM processes. Malformed JSON in primary/audit/verifier output receives one retry through `JsonRetryModel`; `jsonRetries` records recovery or failure, and both calls count toward shared limits. This does not repair findings or relax exact evidence checks.
+
+Detailed reviews use `review-detailed-v1`: each analyzed file or patch segment supplies a behavioral change description alongside correctness findings. A separate bounded synthesis call produces the PR overview and change bullets from those descriptions. Prose containing internal model control markers is rejected; an invalid overview gets at most one retry under the same call/deadline limits. `fileReviews` retains coverage, descriptions, validated findings and the maximum severity for each file. `overallSeverity` is computed deterministically as the highest finding severity across all files (`NONE`, `LOW`, `MEDIUM`, `HIGH`, `CRITICAL`); incomplete coverage is tracked separately. Published summaries show the assessment, overview, severity counts, pinned code links, per-file descriptions and coverage limitations. The file table includes more than 50 files when the comment fits; platform-length limits can shorten the presentation, while the API report keeps the complete map. Findings explain their trigger, expected/actual behavior, impact and a grounded correction. GitHub publication also creates inline COMMENT review threads at validated added lines; stable owned markers reconcile retries on the same commit. A finding no longer retained on that same revision is labeled as withdrawn in its existing thread. Set `GITHUB_INLINE_COMMENTS_ENABLED=false` to disable inline publication. These assessments do not constitute an approval. Automatic resolved/newly missed issue tracking between revisions is not implemented.
+
+Optional GitHub merge gating is disabled by default. Grant the App **Checks: read and write**, accept the installation permission update, set `GITHUB_CHECKS_ENABLED=true` in `.env`, and recreate the worker with `docker compose up -d agent-worker`. The worker starts an `MCP PR review` check on the pinned head commit before analysis. Completed current reviews without HIGH/CRITICAL findings pass; HIGH/CRITICAL findings, partial/outdated coverage, rejected findings, model errors and verification disagreements fail. LOW/MEDIUM findings remain visible recommendations. Unexpected failures attempt to finalize the check as failed; a pending/missing required check also prevents merge.
+
+Publishing a check alone does not enforce merge policy. In each target repository's **Settings → Rules → Rulesets** or branch protection settings, require `MCP PR review` from this GitHub App on the destination branches (for these repositories, `develop` and `main`), require the branch to be up to date, and configure bypass/admin behavior to match the desired policy. Preserve existing required checks. [GitHub requires a recent successful, skipped or neutral completion](https://docs.github.com/en/pull-requests/how-tos/merge-and-close-pull-requests/troubleshooting-required-status-checks) before a check is available as required. A configuration-only neutral check may register the integration on the destination branch; it must explicitly state that it did not review code and must not replace the real result on an open PR head. Both the App configuration and its installation must include Checks permission. No remote protection rule was changed by this update; the local App token lacks Administration permission. Enabling Checks does not itself grant Administration permission. Repository visibility and GitHub plan may limit rule availability.
+
+The earlier paired benchmark used one fresh local analysis and one fresh GPT API analysis for each of 14 PRs/MRs across public GitHub, private GitHub, GitLab and Bitbucket. Both providers use the same verified prompt and commit pairs. [Current results](docs/evaluation/current/README.md) separate defect/clean checks, strict severity grading and publication/read-back. Raw current reports are under `reports/current/`; superseded reports were backed up under ignored `reports/archive/` and removed from the active result tables. These synthetic fixtures do not establish general model accuracy. Replaying that historical fixture cohort requires its explicit repository configuration; the current local allowlists target the three management-massage repositories.
 
 To collect or verify the complete cohort, use `-Platform all` / `--platform all`. `-SubmitOnly -RequireFresh` / `--submit-only --require-fresh` rejects deduplicated jobs in a new evaluation schema; `-Resume` / `--resume` polls and verifies that exact submitted cohort without posting new requests. Specify the expected prompt version and model. Compare the two queues' pinned commits before starting the GPT worker. Run `python3 scripts/summarize_review_comparison.py` after both cohorts finish to regenerate the single current result table; the script rejects mismatched snapshots, models or prompt settings. The fresh comparison records its schemas and settings in `reports/current/campaign.json`.
 
@@ -228,6 +296,25 @@ Stop with `docker compose down`. Do not add `-v` unless intentionally deleting t
 
 ## Model settings
 
-Set `OLLAMA_MODEL`, `OLLAMA_THINK`, `OLLAMA_CONTEXT_LENGTH` and `REVIEW_OUTPUT_TOKENS` in `.env`. `REVIEW_PROMPT_PROFILE=original` is the retained default; `calibrated` explicitly adds severity definitions for experiments. The worker and regression tool both receive that setting. `REVIEW_MODE=verified` enables a second candidate-verification pass using `VERIFIER_MODEL` (default `qwen3:14b`; download with `docker compose exec ollama ollama pull qwen3:14b`). This increases latency and may reject valid findings; it does not guarantee higher accuracy. Repository reads use MCP; inference calls the provider directly.
+The local detailed-review validation uses this explicit profile with two locally installed models; it differs from the clean-audit defaults:
+
+```dotenv
+REVIEW_MODE=verified
+OLLAMA_MODEL=gpt-oss:20b
+OLLAMA_THINK=low
+VERIFIER_PROVIDER=ollama
+VERIFIER_MODEL=qwen3:14b
+VERIFIER_THINK=true
+VERIFIER_OUTPUT_TOKENS=4096
+CLEAN_AUDIT_THINK=low
+CLEAN_AUDIT_OUTPUT_TOKENS=4096
+GITHUB_CHECKS_ENABLED=true
+```
+
+The verifier uses a different local model to check primary proposals. This can reduce correlated errors but does not guarantee accuracy. With one model resident at a time, switching models can add load/swap latency. Keep the GitHub App/installation permissions and required branch checks configured before enabling Checks. Pin a built image using `APP_IMAGE_TAG` and recreate the three Java services after settings change.
+
+Set `OLLAMA_MODEL`, `OLLAMA_THINK`, `OLLAMA_CONTEXT_LENGTH` and `REVIEW_OUTPUT_TOKENS` in `.env`. `REVIEW_PROMPT_PROFILE=original` is the retained default; `calibrated` explicitly adds severity definitions for experiments. The worker and regression tool both receive that setting. `REVIEW_MODE=verified` enables a second candidate-verification pass using `VERIFIER_MODEL` (default `qwen3:14b`; download with `docker compose exec ollama ollama pull qwen3:14b`). Before candidate verification, the orchestrator retrieves the same file at the pinned head through MCP. Declaration excerpts take priority over earlier references when a full file cannot fit. Matching operations from changed OpenAPI JSON contracts provide pinned response/header semantics before optional excerpts; selection and size remain application-controlled. Candidate line numbers and evidence must also match the pinned head. It supplies the complete file when it fits. Otherwise, numbered neighborhoods around every candidate location are mandatory before optional symbol excerpts, with declaration-first selection and whole-file occurrence counts. Overlapping neighborhoods are merged; their radius shrinks from 24 to 12, 6 or 2 lines to fit the same byte budget. If any location cannot fit, verification fails and withholds the candidates. Excerpts cannot establish absence of other definitions. The original patch is preserved, reads are cached within the review, and retrieval/verification failures remain visible. Verification failures withhold candidates from published findings while preserving the original candidates and decisions in the report; the review remains partial. This increases latency and may reject valid findings; it does not guarantee higher accuracy. Repository reads use MCP; inference calls the provider directly.
 
 External inference requires explicit enablement, a repository allowlist and a positive campaign budget; it is disabled by default. Keep private code local unless you explicitly authorize its transmission. Model findings require human judgment; this service does not approve or merge changes.
+
+The Ollama primary, clean-audit and overview roles share a resident 32K runtime context to avoid reloading the same weights between calls; the primary input planner keeps its configured smaller byte budget. Job status includes persisted progress with the current role/files, call state, call counters and last activity, without prompt/code content. Progress resets on a new attempt; interrupted model analysis is restarted rather than resumed from an individual file checkpoint. Known binary images with no textual diff are explicitly excluded from source-code review, while missing source patches remain pending.

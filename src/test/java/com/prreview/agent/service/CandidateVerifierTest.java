@@ -106,6 +106,24 @@ public class CandidateVerifierTest {
     }
 
     @Test
+    void mixedInvalidEvidenceCannotBypassVerificationForTheOtherCandidates() throws Exception {
+        var invalid = new java.util.LinkedHashMap<>(finding);
+        invalid.put("line", 99);
+        var verifier = new ReviewModel() {
+            public String name() { return "must-not-run"; }
+            public ModelGeneration generate(String system, String input, Map<String, Object> schema) {
+                fail("Invalid primary evidence must not reach the verifier"); return null;
+            }
+        };
+        var report = run(new CandidateVerifier(model(primary(List.of(finding, invalid))), verifier, 3096));
+        assertEquals("partial", report.get("status"));
+        assertTrue(Json.list(report.get("findings")).isEmpty());
+        var batch = Json.map(Json.list(Json.map(report.get("verification")).get("batches")).getFirst());
+        assertEquals(2, Json.list(batch.get("primaryFindings")).size());
+        assertEquals("invalid-primary-evidence; verifier not called", batch.get("status"));
+    }
+
+    @Test
     void agreementPreservesFindingAndIncludesBothCallsInUsage() throws Exception {
         var report =
                 run(
@@ -135,6 +153,8 @@ public class CandidateVerifierTest {
                                     .getFirst());
             assertEquals(1, Json.list(batch.get("primaryFindings")).size());
             assertEquals("disagreement", batch.get("status"));
+            assertEquals("partial", Json.map(Json.list(report.get("coverage")).getFirst()).get("status"));
+            assertEquals("partial", Json.map(Json.map(Json.map(report.get("fileReviews")).get("A.java")).get("coverage")).get("status"));
         }
     }
 
@@ -150,7 +170,7 @@ public class CandidateVerifierTest {
                             new CandidateVerifier(
                                     model(primary(List.of(finding))), model(result), 3096));
             assertEquals("partial", report.get("status"));
-            assertEquals(1, Json.list(report.get("findings")).size());
+            assertEquals(0, Json.list(report.get("findings")).size());
         }
     }
 

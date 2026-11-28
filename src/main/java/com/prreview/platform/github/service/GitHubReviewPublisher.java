@@ -163,12 +163,36 @@ public final class GitHubReviewPublisher {
                                         !List.of("analyzed", "excluded")
                                                 .contains(entry.get("status")))
                         .count();
+        boolean complete = "complete".equals(report.get("status"))
+                && Boolean.TRUE.equals(report.get("current"))
+                && Boolean.TRUE.equals(report.get("enumerationComplete")) && pending == 0;
+        result.append("### ").append(!complete ? "🔵 Needs a closer look"
+                : findings.isEmpty() ? "🟢 No validated issues found" : "🟡 Changes recommended").append("\n\n");
+        if (report.get("overallSeverity") instanceof String severity)
+            result.append("**Highest reported severity: ").append(escape(severity)).append("**")
+                    .append(complete ? ".\n\n" : " (review coverage is incomplete).\n\n");
+        if (report.get("changeTitle") instanceof String title && !title.isBlank())
+            result.append(escape(title)).append("\n\n");
+        if (report.get("changeOverview") instanceof Map<?, ?> rawOverview) {
+            var overview = Json.map(rawOverview);
+            result.append("#### What changed in this PR\n\n")
+                    .append(escape(Json.text(overview, "overview"))).append("\n\n");
+            for (Object bullet : Json.list(overview.get("changes")))
+                result.append("- ").append(escape(String.valueOf(bullet))).append('\n');
+            result.append("\n");
+        }
+        if (!findings.isEmpty()) {
+            var counts = new java.util.LinkedHashMap<String, Long>();
+            for (String severity : List.of("CRITICAL", "HIGH", "MEDIUM", "LOW")) {
+                long count = findings.stream().map(Json::map).filter(f -> severity.equals(f.get("severity"))).count();
+                if (count > 0) counts.put(severity, count);
+            }
+            result.append("**").append(findings.size()).append(" finding(s)** — ");
+            result.append(counts.entrySet().stream().map(e -> e.getValue() + " " + e.getKey())
+                    .collect(java.util.stream.Collectors.joining(", "))).append(".\n\n");
+            result.append("#### Findings\n\n");
+        }
         if (findings.isEmpty()) {
-            boolean complete =
-                    "complete".equals(report.get("status"))
-                            && Boolean.TRUE.equals(report.get("current"))
-                            && Boolean.TRUE.equals(report.get("enumerationComplete"))
-                            && pending == 0;
             result.append(
                     complete
                             ? "No validated issues found in the current PR revision.\n"
@@ -178,13 +202,20 @@ public final class GitHubReviewPublisher {
         }
         for (Object item : findings) {
             var finding = Json.map(item);
+            String location = escape(Json.text(finding, "file")) + ":" + finding.get("line");
+            if ("github".equals(report.get("platform"))
+                    && String.valueOf(report.get("repository")).matches("[A-Za-z0-9_-]+/[A-Za-z0-9_.-]+")
+                    && headSha.matches("[a-fA-F0-9]{40}")) {
+                String encodedPath = java.net.URLEncoder.encode(Json.text(finding, "file"),
+                        java.nio.charset.StandardCharsets.UTF_8).replace("+", "%20").replace("%2F", "/");
+                location = "[" + location + "](https://github.com/" + report.get("repository")
+                        + "/blob/" + headSha + "/" + encodedPath + "#L" + finding.get("line") + ")";
+            }
             String text =
                     "- **"
                             + escape(Json.text(finding, "severity"))
                             + "** "
-                            + escape(Json.text(finding, "file"))
-                            + ":"
-                            + finding.get("line")
+                            + location
                             + " - "
                             + escape(Json.text(finding, "explanation"))
                             + "\n";
@@ -199,10 +230,70 @@ public final class GitHubReviewPublisher {
                 .append(". Model: ")
                 .append(escape(String.valueOf(report.get("model"))))
                 .append(".\n");
+        if (pending > 0) {
+            var reasons = new java.util.LinkedHashMap<String, Integer>();
+            for (Object item : Json.list(report.get("coverage"))) {
+                var entry = Json.map(item);
+                if (!List.of("analyzed", "excluded").contains(entry.get("status")))
+                    reasons.merge(String.valueOf(entry.getOrDefault("reason", "Unspecified")), 1, Integer::sum);
+            }
+            result.append("\nCoverage limitations:\n");
+            for (var reason : reasons.entrySet()) {
+                if (result.length() > 58_000) break;
+                result.append("- ").append(reason.getValue()).append(" file(s): ")
+                        .append(escape(clip(reason.getKey(), 300))).append(".\n");
+            }
+        }
+        var errors = Json.list(report.getOrDefault("errors", List.of()));
+        if (!errors.isEmpty()) {
+            result.append("\nInference/validation errors (first three):\n");
+            for (Object error : errors.subList(0, Math.min(errors.size(), 3)))
+                result.append("- ").append(escape(clip(String.valueOf(error), 300))).append('\n');
+        }
+        if (report.get("patchSegments") instanceof Map<?, ?> segments && !segments.isEmpty())
+            result.append("\nLarge patches were reviewed in separate segments for ")
+                    .append(segments.size())
+                    .append(" file(s). Interactions across segments may require further human analysis.\n");
+        if (report.get("changedFiles") instanceof List<?> changed && !changed.isEmpty()) {
+            var coverage = new java.util.HashMap<String, String>();
+            for (Object item : Json.list(report.get("coverage"))) {
+                var row = Json.map(item);
+                coverage.put(String.valueOf(row.get("file")), String.valueOf(row.get("status")));
+            }
+            var fileSummaries = report.get("fileSummaries") instanceof Map<?, ?> map ? Json.map(map) : Map.<String, Object>of();
+            var fileReviews = report.get("fileReviews") instanceof Map<?, ?> map ? Json.map(map) : Map.<String, Object>of();
+            result.append("\n<details>\n<summary>Files in this revision and review coverage</summary>\n\n")
+                    .append("| File | Change | Lines | Coverage | Severity | Description |\n| --- | --- | --- | --- | --- | --- |\n");
+            int shown = 0;
+            for (Object item : changed) {
+                if (result.length() > 58_000) break;
+                var file = Json.map(item);
+                String path = String.valueOf(file.get("file"));
+                result.append("| ").append(escape(clip(path, 200))).append(" | ")
+                        .append(escape(String.valueOf(file.get("change")))).append(" | +")
+                        .append(file.get("additions")).append(" / -").append(file.get("deletions"))
+                        .append(" | ").append(escape(coverage.getOrDefault(path, "pending"))).append(" | ");
+                Object descriptions = fileSummaries.get(path);
+                result.append(fileReviews.get(path) instanceof Map<?, ?> review
+                        ? escape(String.valueOf(review.get("severity"))) : "NONE").append(" | ");
+                if (descriptions instanceof List<?> list)
+                    result.append(escape(clip(list.stream().map(String::valueOf).distinct()
+                            .collect(java.util.stream.Collectors.joining(" ")), 900)));
+                else result.append("Description unavailable");
+                result.append(" |\n");
+                shown++;
+            }
+            if (shown < changed.size()) result.append("\nAdditional files are listed in the saved report.\n");
+            result.append("\n</details>\n");
+        }
         return result.toString();
     }
 
-    private static String escape(String value) {
+    private static String clip(String text, int maximum) {
+        return text.length() <= maximum ? text : text.substring(0, maximum) + "...";
+    }
+
+    static String escape(String value) {
         return value.replace('\r', ' ')
                 .replace('\n', ' ')
                 .replace("@", "@\u200b")
@@ -217,6 +308,7 @@ public final class GitHubReviewPublisher {
                 .replace(")", "\\)")
                 .replace("*", "\\*")
                 .replace("_", "\\_")
-                .replace("!", "\\!");
+                .replace("!", "\\!")
+                .replace("|", "\\|");
     }
 }

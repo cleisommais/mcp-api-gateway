@@ -17,6 +17,61 @@ import java.util.concurrent.atomic.AtomicInteger;
 
 public class ReviewServiceTest {
     @Test
+    void truncatedAuditAdaptsLaterFilesWithinSharedCallBudget() throws Exception {
+        for (int limit : List.of(2, 6, 7)) {
+            var count = new AtomicInteger();
+            var thinking = java.util.Collections.synchronizedList(new java.util.ArrayList<Object>());
+            var server = HttpServer.create(new InetSocketAddress("127.0.0.1", 0), 0);
+            server.createContext("/", exchange -> {
+                Object response = switch (exchange.getRequestURI().getPath()) {
+                    case "/api/version" -> Map.of("version", "synthetic");
+                    case "/api/show" -> Map.of("details", Map.of());
+                    case "/api/tags" -> Map.of("models", List.of());
+                    case "/api/chat" -> {
+                        var request = Json.object(new String(exchange.getRequestBody().readAllBytes(),
+                                java.nio.charset.StandardCharsets.UTF_8));
+                        assertEquals(32768, Json.map(request.get("options")).get("num_ctx"));
+                        thinking.add(request.get("think"));
+                        int call = count.incrementAndGet();
+                        if (call == 3) assertEquals("low", request.get("think"));
+                        String content = call >= 6 ? (call == 6 && limit == 7 ? "{" : "{\"overview\":\"Fixture change\",\"changes\":[\"Updates fixture\"]}")
+                                : "{\"summary\":\"OK\",\"findings\":[],\"changeDescription\":\"Updates fixture\"}";
+                        yield Map.of("done", true, "done_reason", call == 2 ? "length" : "stop",
+                                "message", Map.of("content", content),
+                                "prompt_eval_count", 12, "eval_count", call == 2 ? 8192 : 100);
+                    }
+                    default -> throw new AssertionError("Unexpected request");
+                };
+                byte[] bytes = Json.write(response).getBytes(java.nio.charset.StandardCharsets.UTF_8);
+                exchange.sendResponseHeaders(200, bytes.length);
+                try (var stream = exchange.getResponseBody()) { stream.write(bytes); }
+            });
+            server.start();
+            try (var session = new ReviewService(Map.of(
+                    "OLLAMA_BASE_URL", "http://127.0.0.1:" + server.getAddress().getPort() + "/",
+                    "REVIEW_MAX_MODEL_CALLS", Integer.toString(limit)), "github", "owner/repo")) {
+                var report = session.review(source(2));
+                assertEquals(limit, count.get());
+                assertEquals(limit >= 6 ? "complete" : "partial", report.get("status"));
+                assertEquals(limit == 7 ? 8792L : limit == 6 ? 8692L : 8292L,
+                        Json.map(report.get("usage")).get("outputTokens"));
+                assertTrue(report.get("cleanReviewAudit").toString().contains("lower-thinking"));
+                if (limit >= 6)
+                    assertTrue(report.get("inference").toString().contains("clean-audit-retry"));
+                if (limit >= 6) {
+                    assertEquals("low", thinking.get(4), "Later clean files must not repeat the exhausted medium audit");
+                    assertEquals("Fixture change", Json.map(report.get("changeOverview")).get("overview"));
+                    assertFalse(Json.map(report.get("fileSummaries")).isEmpty());
+                    assertEquals("review-detailed-v1", report.get("promptVersion"));
+                    if (limit == 7) assertEquals(1, report.get("overviewRetries"));
+                }
+            } finally {
+                server.stop(0);
+            }
+        }
+    }
+
+    @Test
     void defaultsToRetainedOriginalPromptAndAllowsExplicitCalibration() throws Exception {
         for (boolean calibrated : List.of(false, true)) {
             var model =
@@ -58,6 +113,14 @@ public class ReviewServiceTest {
     }
 
     private ChangeSource source() {
+        return source(1);
+    }
+
+    private ChangeSource source(int count) {
+        var files = new java.util.ArrayList<FileChange>();
+        for (int i = 0; i < count; i++) files.add(new FileChange(
+                ((char) ('A' + i)) + ".java", "modified", "@@ -1 +1 @@\n-old();\n+broken();",
+                true, 1, 1, "source"));
         var snapshot =
                 new ChangeSnapshot(
                         "github",
@@ -69,17 +132,9 @@ public class ReviewServiceTest {
                         "b".repeat(40),
                         "owner/repo",
                         "open",
-                        1,
+                        count,
                         true,
-                        List.of(
-                                new FileChange(
-                                        "A.java",
-                                        "modified",
-                                        "@@ -1 +1 @@\n-old();\n+broken();",
-                                        true,
-                                        1,
-                                        1,
-                                        "source")));
+                        files);
         return new ChangeSource() {
             @Override
             public ChangeSnapshot snapshot() {

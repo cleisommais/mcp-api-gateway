@@ -20,6 +20,28 @@ public class ReviewEngineTest {
     private static final String PATCH = "@@ -1,2 +1,2 @@\n-old();\n+broken();\n context();";
 
     @Test
+    void explicitlyExcludesBinaryImagesWithoutHidingMissingSourcePatches() throws Exception {
+        var report = new ReviewEngine(8192, 4).review(new FakeSource(List.of(
+                new FileChange("logo.png", "added", "", false, 0, 0, "code"),
+                file("Missing.java", "", false)), true),
+                model((s, c) -> "{\"summary\":\"OK\",\"findings\":[]}"));
+        assertEquals("partial", report.get("status"));
+        var coverage = (List<?>) report.get("coverage");
+        assertEquals("excluded", ((Coverage) coverage.get(0)).status());
+        assertEquals("pending", ((Coverage) coverage.get(1)).status());
+    }
+
+    @Test
+    void overallSeverityIsTheHighestFindingSeverity() {
+        var high = new com.prreview.domain.model.Finding("A.java", 1, "HIGH", "Failure", "broken();");
+        var medium = new com.prreview.domain.model.Finding("B.java", 1, "MEDIUM", "Incorrect result", "broken();");
+        var critical = new com.prreview.domain.model.Finding("C.java", 1, "CRITICAL", "Boundary compromise", "broken();");
+        assertEquals("NONE", ReviewEngine.highestSeverity(List.of()));
+        assertEquals("HIGH", ReviewEngine.highestSeverity(List.of(medium, high)));
+        assertEquals("CRITICAL", ReviewEngine.highestSeverity(List.of(high, critical, medium)));
+    }
+
+    @Test
     void acceptsOnlyEvidenceAtAnAddedLineAndRejectsInventedLocations() throws Exception {
         var valid = candidate("Example.java", 1, "broken();");
         assertEquals(
@@ -219,6 +241,94 @@ public class ReviewEngineTest {
                 evidence);
     }
 
+    @Test
+    void configuredFileIsolationSendsEachFileSeparately() throws Exception {
+        var source = new FakeSource(List.of(file("A.java", PATCH, true), file("B.java", PATCH, true)), true);
+        var calls = new java.util.concurrent.atomic.AtomicInteger();
+        var report = new ReviewEngine(16384, 100, "original", 4096, 1).review(source, model((s, c) -> {
+            assertEquals(1, Json.list(Json.object(c).get("files")).size());
+            calls.incrementAndGet();
+            return "{\"summary\":\"OK\",\"findings\":[]}";
+        }));
+        assertEquals(2, calls.get());
+        assertEquals("complete", report.get("status"));
+    }
+
+    @Test
+    void segmentsLargeNewFilesWithoutLosingLineCoordinates() throws Exception {
+        String patch = "@@ -0,0 +1,300 @@\n"
+                + java.util.stream.IntStream.rangeClosed(1, 300)
+                        .mapToObj(i -> "+call" + i + "();")
+                        .collect(java.util.stream.Collectors.joining("\n"));
+        var seen = new java.util.TreeMap<Integer, String>();
+        var report = new ReviewEngine(8192, 40, "original", 4096).review(
+                new FakeSource(List.of(file("Large.java", patch, true)), true),
+                model((system, context) -> {
+                    assertTrue(context.getBytes(java.nio.charset.StandardCharsets.UTF_8).length <= 3096);
+                    var entry = Json.map(Json.list(Json.object(context).get("files")).getFirst());
+                    ReviewEngine.addedLines(Json.text(entry, "patch")).forEach((line, text) -> {
+                        assertEquals("call" + line + "();", text);
+                        seen.put(line, text);
+                    });
+                    return "{\"summary\":\"OK\",\"findings\":[]}";
+                }));
+        assertEquals(ReviewEngine.addedLines(patch), seen);
+        assertEquals("complete", report.get("status"));
+        assertTrue(((Number) Json.map(report.get("patchSegments")).get("Large.java")).intValue() > 1);
+        assertEquals(1, ((List<?>) report.get("coverage")).size());
+        assertTrue(report.get("warnings").toString().contains("interactions across segments"));
+    }
+
+    @Test
+    void laterSuccessfulSegmentsNeverHideAnEarlierFailureOrUnreviewedTail() throws Exception {
+        String patch = "@@ -0,0 +1,150 @@\n" + "+call();\n".repeat(150);
+        for (boolean failFirst : List.of(true, false)) {
+            var calls = new java.util.concurrent.atomic.AtomicInteger();
+            var report = new ReviewEngine(8192, failFirst ? 40 : 1, "original", 4096).review(
+                    new FakeSource(List.of(file("Large.java", patch, true)), true),
+                    model((s, c) -> {
+                        if (calls.incrementAndGet() == 1 && failFirst)
+                            throw new java.io.IOException("Synthetic first segment failure");
+                        return "{\"summary\":\"OK\",\"findings\":[]}";
+                    }));
+            assertEquals("partial", report.get("status"));
+            assertEquals("pending", ((Coverage) ((List<?>) report.get("coverage")).getFirst()).status());
+            if (failFirst) assertTrue(calls.get() > 1);
+        }
+    }
+
+    @Test
+    void packsManySmallHunksIntoBoundedSegmentsInsteadOfOneCallPerHunk() {
+        String patch = java.util.stream.IntStream.range(0, 26)
+                .mapToObj(i -> "@@ -" + (i * 20 + 1) + ",1 +" + (i * 20 + 1)
+                        + ",1 @@\n-old" + i + "();\n+new" + i + "();")
+                .collect(java.util.stream.Collectors.joining("\n"));
+        var parts = PatchSegments.split(patch, part -> part.length() <= 400);
+        assertTrue(parts.size() > 1);
+        assertTrue(parts.size() < 10);
+        var added = new java.util.TreeMap<Integer, String>();
+        for (String part : parts) {
+            assertTrue(part.length() <= 400);
+            added.putAll(ReviewEngine.addedLines(part));
+        }
+        assertEquals(ReviewEngine.addedLines(patch), added);
+    }
+
+    @Test
+    void segmenterPreservesDeletedLinesAcrossMultipleHunks() {
+        String patch = "@@ -3,2 +3,2 @@\n-old();\n+new();\n same();\n"
+                + "@@ -20,2 +20,1 @@\n-remove();\n keep();";
+        var parts = PatchSegments.split(patch, part -> part.length() < 65);
+        assertFalse(parts.isEmpty());
+        var added = new java.util.TreeMap<Integer, String>();
+        for (String part : parts) added.putAll(ReviewEngine.addedLines(part));
+        assertEquals(ReviewEngine.addedLines(patch), added);
+        assertTrue(parts.stream().anyMatch(part -> part.contains("-old();")));
+        assertTrue(parts.stream().anyMatch(part -> part.contains("-remove();")));
+        assertTrue(PatchSegments.split("@@ -0,0 +1 @@\n+" + "x".repeat(1000),
+                part -> part.length() < 100).isEmpty());
+    }
+
     private static FileChange file(String path, String patch, boolean complete) {
         return new FileChange(path, "modified", patch, complete, 1, 1, "code");
     }
@@ -272,9 +382,9 @@ public class ReviewEngineTest {
 
         @Override
         public String fileAtCommit(String sha, String path) {
-            assertEquals("b".repeat(40), sha);
+            assertTrue(java.util.Set.of("a".repeat(40), "b".repeat(40)).contains(sha));
             reads++;
-            return "broken();";
+            return sha.startsWith("a") ? "old();" : "broken();";
         }
 
         @Override

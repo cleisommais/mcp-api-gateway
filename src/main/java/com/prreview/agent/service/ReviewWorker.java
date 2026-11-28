@@ -11,6 +11,8 @@ import com.prreview.platform.bitbucket.client.BitbucketApiClient;
 import com.prreview.platform.bitbucket.service.BitbucketReviewPublisher;
 import com.prreview.platform.github.client.GitHubApiClient;
 import com.prreview.platform.github.service.GitHubReviewPublisher;
+import com.prreview.platform.github.service.GitHubCheckPublisher;
+import com.prreview.platform.github.service.GitHubInlinePublisher;
 import com.prreview.platform.gitlab.client.GitLabApiClient;
 import com.prreview.platform.gitlab.service.GitLabReviewPublisher;
 
@@ -58,6 +60,7 @@ public final class ReviewWorker {
         var ownsLease = new java.util.concurrent.atomic.AtomicBoolean(true);
         var wroteThisAttempt = new java.util.concurrent.atomic.AtomicBoolean(false);
         String stage = "snapshot";
+        GitHubCheckPublisher check = null;
         heartbeat.scheduleAtFixedRate(
                 () -> {
                     try {
@@ -74,6 +77,11 @@ public final class ReviewWorker {
             if (job.platform().equals("github")
                     && job.installationId() != Long.parseLong(env("GITHUB_INSTALLATION_ID", "0")))
                 throw new SecurityException("Job installation mismatch");
+            if (job.platform().equals("github") && "true".equals(env("GITHUB_CHECKS_ENABLED", "false"))) {
+                stage = "check-publication";
+                check = new GitHubCheckPublisher(GitHubApiClient.environment(job.repository(), true));
+                check.start(job);
+            }
             Map<String, Object> report;
             if (job.report() != null) {
                 report = Json.object(job.report());
@@ -104,7 +112,8 @@ public final class ReviewWorker {
                                         job.platform(),
                                         job.repository(),
                                         null,
-                                        inference);
+                                        inference,
+                                        progress -> store.saveProgress(job.id(), owner, Json.write(progress)));
                         var source =
                                 new GatewayMcpClient(
                                         URI.create(
@@ -167,6 +176,7 @@ public final class ReviewWorker {
                     || "outdated".equals(report.get("status")))
                 throw new GitHubReviewPublisher.Outdated();
             stage = "publication";
+            var activeCheck = check;
             store.publicationLock(
                     job,
                     () -> {
@@ -213,6 +223,9 @@ public final class ReviewWorker {
                                                         wroteThisAttempt.set(true);
                                                     });
                         }
+                        if (job.platform().equals("github") && "true".equals(env("GITHUB_INLINE_COMMENTS_ENABLED", "true")))
+                            new GitHubInlinePublisher(GitHubApiClient.environment(job.repository(), true)).publish(job, report);
+                        if (activeCheck != null) activeCheck.complete(job, report, id);
                         store.finish(
                                 job.id(),
                                 owner,
@@ -277,6 +290,14 @@ public final class ReviewWorker {
                             + ": "
                             + error.getClass().getSimpleName());
         } finally {
+            if (check != null && ownsLease.get()) {
+                try {
+                    check.failIfUnfinished(job);
+                } catch (Exception error) {
+                    System.err.println("Could not finalize GitHub check; job=" + job.id()
+                            + "; error=" + error.getClass().getSimpleName());
+                }
+            }
             heartbeat.shutdownNow();
         }
         return true;

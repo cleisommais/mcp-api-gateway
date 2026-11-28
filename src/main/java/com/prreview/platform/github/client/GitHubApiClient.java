@@ -134,6 +134,7 @@ public final class GitHubApiClient {
                             Path.of(environment.get("GITHUB_PRIVATE_KEY_PATH")),
                             repository,
                             publishing,
+                            publishing && "true".equals(System.getenv("GITHUB_CHECKS_ENABLED")),
                             Clock.systemUTC()));
         } catch (Exception error) {
             throw new ConfigurationException();
@@ -190,6 +191,7 @@ public final class GitHubApiClient {
         private final java.security.PrivateKey key;
         private final String repository;
         private final boolean publishing;
+        private final boolean checks;
         private final Clock clock;
         private String cached;
         private Instant expires = Instant.EPOCH;
@@ -206,6 +208,11 @@ public final class GitHubApiClient {
                 boolean publishing,
                 Clock clock)
                 throws Exception {
+            this(base, appId, installationId, keyPath, repository, publishing, false, clock);
+        }
+
+        public AppCredential(URI base, String appId, long installationId, Path keyPath,
+                String repository, boolean publishing, boolean checks, Clock clock) throws Exception {
             if (appId == null
                     || !appId.matches("[0-9]+")
                     || installationId < 1
@@ -216,6 +223,7 @@ public final class GitHubApiClient {
             this.installationId = installationId;
             this.repository = repository;
             this.publishing = publishing;
+            this.checks = checks;
             this.clock = clock;
             String pem = Files.readString(keyPath);
             byte[] der = Base64.getMimeDecoder().decode(pem.replaceAll("-----[A-Z ]+-----", ""));
@@ -237,8 +245,10 @@ public final class GitHubApiClient {
                 throw new SecurityException(
                         "Installation token requested outside registered repository");
             if (cached == null || !clock.instant().plusSeconds(60).isBefore(expires)) {
-                var permissions =
-                        Map.of("contents", "read", "pull_requests", publishing ? "write" : "read");
+                var permissions = new java.util.LinkedHashMap<String, String>();
+                permissions.put("contents", "read");
+                permissions.put("pull_requests", publishing ? "write" : "read");
+                if (checks) permissions.put("checks", "write");
                 var response =
                         appRequest(
                                 "POST",

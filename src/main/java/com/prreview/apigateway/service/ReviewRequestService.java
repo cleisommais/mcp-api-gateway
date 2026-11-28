@@ -119,6 +119,7 @@ public final class ReviewRequestService {
     public ReviewStatusResponse status(UUID id) throws Exception {
         var job = jobs.find(id);
         if (job == null) return null;
+        String progress = jobs.progress(id);
         return new ReviewStatusResponse(
                 job.id().toString(),
                 job.platform(),
@@ -132,6 +133,7 @@ public final class ReviewRequestService {
                 job.publicationUrl(),
                 job.createdAt(),
                 job.updatedAt(),
-                job.report() == null ? null : Json.object(job.report()));
+                job.report() == null ? null : Json.object(job.report()),
+                progress == null ? null : Json.object(progress));
     }
 }

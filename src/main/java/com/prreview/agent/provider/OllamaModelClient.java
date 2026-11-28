@@ -108,12 +108,15 @@ public final class OllamaModelClient implements ReviewModel {
                 "capabilities",
                 show.getOrDefault("capabilities", List.of()),
                 "supportedThinking",
-                supportedThinking);
+                supportedThinking,
+                "structuredOutput",
+                "canonical-json-schema");
     }
 
     @Override
     public ModelGeneration generate(String system, String input, Map<String, Object> schema)
             throws Exception {
+        Object orderedSchema = canonical(schema);
         var response =
                 request(
                         "api/chat",
@@ -132,10 +135,10 @@ public final class OllamaModelClient implements ReviewModel {
                                                 "content",
                                                 system
                                                         + "\nRequired output JSON schema:\n"
-                                                        + Json.write(schema)),
+                                                        + Json.write(orderedSchema)),
                                         Map.of("role", "user", "content", input)),
                                 "format",
-                                schema,
+                                orderedSchema,
                                 "options",
                                 Map.of(
                                         "temperature",
@@ -156,6 +159,16 @@ public final class OllamaModelClient implements ReviewModel {
                 number(response, "total_duration") / 1_000_000,
                 number(response, "prompt_eval_count"),
                 number(response, "eval_count"));
+    }
+
+    private static Object canonical(Object value) {
+        if (value instanceof Map<?, ?> map) {
+            var sorted = new java.util.TreeMap<String, Object>();
+            for (var entry : map.entrySet()) sorted.put(String.valueOf(entry.getKey()), canonical(entry.getValue()));
+            return sorted;
+        }
+        if (value instanceof List<?> list) return list.stream().map(OllamaModelClient::canonical).toList();
+        return value;
     }
 
     public boolean probeTools() throws Exception {

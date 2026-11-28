@@ -264,7 +264,7 @@ WITH candidate AS (
     AND (SELECT count(*) FROM jobs r WHERE r.repository_id=q.repository_id AND r.platform=q.platform
          AND r.state IN ('running','publishing') AND r.lease_until>now()) < ?
   ORDER BY q.created_at FOR UPDATE OF q SKIP LOCKED LIMIT 1)
-UPDATE jobs SET state='running',attempts=attempts+1,run_owner=?,lease_until=now()+(? * interval '1 second'),updated_at=now()
+UPDATE jobs SET state='running',attempts=attempts+1,progress=NULL,failure_code=NULL,run_owner=?,lease_until=now()+(? * interval '1 second'),updated_at=now()
 FROM candidate WHERE jobs.id=candidate.id RETURNING jobs.*
 """)) {
                 statement.setInt(1, maxActive);
@@ -312,6 +312,19 @@ FROM candidate WHERE jobs.id=candidate.id RETURNING jobs.*
                 id,
                 owner,
                 report);
+    }
+
+    public void saveProgress(UUID id, String owner, String progress) throws Exception {
+        update("UPDATE jobs SET progress=?::jsonb,updated_at=now() WHERE id=? AND run_owner=?"
+                + " AND lease_until>now() AND state='running'", id, owner, progress);
+    }
+
+    public String progress(UUID id) throws Exception {
+        try (var connection = connection();
+                var statement = connection.prepareStatement("SELECT progress::text FROM jobs WHERE id=?")) {
+            statement.setObject(1, id);
+            try (var rows = statement.executeQuery()) { return rows.next() ? rows.getString(1) : null; }
+        }
     }
 
     public void beginPublication(UUID id, String owner) throws Exception {
@@ -398,7 +411,7 @@ WHERE id=? AND state IN ('failed','publication_uncertain')
                 var statement =
                         connection.prepareStatement(
                                 """
-UPDATE jobs SET state='queued',report=NULL,run_owner=NULL,lease_until=NULL,
+UPDATE jobs SET state='queued',report=NULL,progress=NULL,run_owner=NULL,lease_until=NULL,
 failure_code=NULL,updated_at=now() WHERE id=? AND state NOT IN ('queued','running','publishing')
 """)) {
             statement.setObject(1, id);
