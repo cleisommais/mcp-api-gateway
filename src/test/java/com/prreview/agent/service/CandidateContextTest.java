@@ -72,8 +72,8 @@ class CandidateContextTest {
         var blind = Map.<String, Object>of(
                 "file", "src/admin/admin-settings.ts",
                 "line", 2,
-                "severity", "HIGH",
-                "evidence", "type Preview = SettingsConflictPreview;");
+                "evidence", "type Preview = SettingsConflictPreview;",
+                "claim", "Using this type prevents the module from compiling.");
 
         String input = reader.input(
                 "{}",

@@ -1,4 +1,4 @@
-param([string]$BaseUrl='http://localhost:18081', [int]$TimeoutSeconds=3600, [ValidateSet('existing','bitbucket','all')][string]$Platform='existing', [ValidatePattern('^[a-z0-9-]{1,40}$')][string]$Label, [ValidatePattern('^[a-z][a-z0-9_]{0,62}$')][string]$DatabaseSchema, [ValidateSet('review-original-v3','review-calibrated-v2')][string]$ExpectedPromptVersion, [string]$ExpectedModel, [switch]$SubmitOnly, [switch]$Resume, [switch]$RequireFresh)
+param([string]$BaseUrl='http://localhost:18081', [int]$TimeoutSeconds=3600, [ValidateSet('existing','bitbucket','all')][string]$Platform='existing', [ValidatePattern('^[a-z0-9-]{1,40}$')][string]$Label, [ValidatePattern('^[a-z][a-z0-9_]{0,62}$')][string]$DatabaseSchema, [ValidateSet('review-original-v3','review-original-v4','review-calibrated-v2')][string]$ExpectedPromptVersion, [string]$ExpectedModel, [switch]$SubmitOnly, [switch]$Resume, [switch]$RequireFresh)
 $ErrorActionPreference='Stop'
 if($SubmitOnly -and $Resume){throw 'SubmitOnly and Resume are mutually exclusive'}
 $root=Split-Path -Parent $PSScriptRoot

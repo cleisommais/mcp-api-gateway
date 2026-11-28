@@ -26,6 +26,8 @@ public class CandidateVerifierTest {
                     1,
                     "evidence",
                     "broken();",
+                    "claim",
+                    "Calling the changed method with a valid input returns the wrong result.",
                     "severity",
                     "HIGH",
                     "explanation",
@@ -139,6 +141,38 @@ public class CandidateVerifierTest {
     }
 
     @Test
+    void missingObjectiveClaimCannotBeAcceptedOrSentToVerifier() throws Exception {
+        var missingClaim = new java.util.LinkedHashMap<>(finding);
+        missingClaim.remove("claim");
+        var verifier =
+                new ReviewModel() {
+                    @Override
+                    public String name() {
+                        return "must-not-run";
+                    }
+
+                    @Override
+                    public ModelGeneration generate(
+                            String system, String input, Map<String, Object> schema) {
+                        fail("A candidate without an objective claim must not reach verification");
+                        return null;
+                    }
+                };
+        var report =
+                run(
+                        new CandidateVerifier(
+                                model(primary(List.of(missingClaim))), verifier, 3096));
+
+        assertEquals("partial", report.get("status"));
+        assertTrue(Json.list(report.get("findings")).isEmpty());
+        var batch =
+                Json.map(
+                        Json.list(Json.map(report.get("verification")).get("batches"))
+                                .getFirst());
+        assertEquals("invalid-primary-claim; verifier not called", batch.get("status"));
+    }
+
+    @Test
     void disagreementIsVisibleAndCannotBecomeACleanZeroFindingReview() throws Exception {
         for (String verdict : List.of("disputed", "uncertain")) {
             var report =
@@ -198,10 +232,13 @@ public class CandidateVerifierTest {
                                 Json.map(Json.list(change.get("files")).getFirst()).get("patch"));
                         var blindCandidate = Json.map(Json.list(payload.get("candidates")).getFirst());
                         assertEquals(
-                                Set.of("file", "line", "severity", "evidence"),
+                                Set.of("file", "line", "evidence", "claim"),
                                 blindCandidate.keySet());
+                        assertEquals(
+                                "Calling the changed method with a valid input returns the wrong result.",
+                                blindCandidate.get("claim"));
                         assertFalse(input.contains("Concrete failure"));
-                        assertTrue(system.contains("Try to falsify"));
+                        assertTrue(system.contains("Try to falsify the claim"));
                         assertEquals(CandidateVerifier.SCHEMA, schema);
                         seen.incrementAndGet();
                         return new ModelGeneration(decision("supported"), 1, 10, 5);

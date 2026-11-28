@@ -105,7 +105,7 @@ public class ReviewServiceTest {
             try (var session = new ReviewService(env, "github", "owner/repo", model)) {
                 var report = session.review(source());
                 assertEquals(
-                        calibrated ? "review-calibrated-v2" : "review-original-v3",
+                        calibrated ? "review-calibrated-v2" : "review-original-v4",
                         report.get("promptVersion"));
                 assertEquals("complete", report.get("status"));
             }
