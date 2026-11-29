@@ -63,7 +63,7 @@ class BitbucketChangeSourceTest {
     }
 
     @Test
-    void pinsSnapshotAndOnlyReadsChangedTextAtItsImmutableHead() throws Exception {
+    void pinsSnapshotAndOnlyReadsChangedTextAtItsImmutableBaseOrHead() throws Exception {
         try (var fixture = new BitbucketFixture(BitbucketFixture::standard)) {
             var source = fixture.source();
             var snapshot = source.snapshot();
@@ -76,9 +76,14 @@ class BitbucketChangeSourceTest {
             assertTrue(snapshot.files().getFirst().patchComplete());
             assertEquals(PATCH, snapshot.files().getFirst().patch());
             assertEquals("return amount * 100;", source.fileAtCommit(HEAD, "Money.java"));
+            assertEquals("return amount * 100;", source.fileAtCommit(BASE, "Money.java"));
+            assertTrue(fixture.requests.stream().anyMatch(
+                    path -> path.contains("/src/" + BASE + "/Money.java")));
             assertTrue(source.isCurrent(snapshot));
+            int requestsBeforeForeignSha = fixture.requests.size();
             assertThrows(
-                    IllegalArgumentException.class, () -> source.fileAtCommit(BASE, "Money.java"));
+                    IllegalArgumentException.class, () -> source.fileAtCommit("c".repeat(40), "Money.java"));
+            assertEquals(requestsBeforeForeignSha, fixture.requests.size());
             assertThrows(
                     IllegalArgumentException.class,
                     () -> source.fileAtCommit(HEAD, "not-changed.java"));

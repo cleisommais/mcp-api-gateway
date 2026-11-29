@@ -127,15 +127,18 @@ public final class GitHubChangeSource {
     }
 
     public String fileAtCommit(String requestedSha, String path) throws Exception {
-        if (pinned == null || !pinned.headSha().equals(requestedSha)) {
-            throw new IllegalArgumentException("File reads require the pinned head SHA");
+        if (pinned == null || !(pinned.headSha().equals(requestedSha)
+                || pinned.baseSha().equals(requestedSha))) {
+            throw new IllegalArgumentException("File reads require a pinned base or head SHA");
         }
+        String readRepository = pinned.headSha().equals(requestedSha)
+                ? pinned.headRepository() : pinned.repository();
         String encoded = encodePath(path);
         var file =
                 Json.map(
                         get(
                                 "repos/"
-                                        + pinned.headRepository()
+                                        + readRepository
                                         + "/contents/"
                                         + encoded
                                         + "?ref="

@@ -11,6 +11,8 @@ import java.util.stream.Collectors;
 /** The reviewed downstream contract is pinned independently of discovery. */
 public final class ReviewToolCatalog {
     private ReviewToolCatalog() {}
+    private static final String LEGACY_FILE_DESCRIPTION =
+            "Read a text file from this PR at its pinned head SHA only.";
 
     static final Map<String, Object> EMPTY =
             Map.of("type", "object", "properties", Map.of(), "additionalProperties", false);
@@ -31,7 +33,7 @@ public final class ReviewToolCatalog {
                     "get_change_snapshot",
                             "Read metadata and all available file patches, pinning base/head SHAs.",
                     "get_file_at_commit",
-                            "Read a text file from this PR at its pinned head SHA only.",
+                            "Read a text file from this PR at its pinned base or head SHA only.",
                     "get_change_state",
                             "Check whether the pinned base/head/state are still current.");
 
@@ -45,8 +47,10 @@ public final class ReviewToolCatalog {
         }
         for (var tool : tools) {
             var expected = "get_file_at_commit".equals(tool.name()) ? FILE : EMPTY;
-            if (!expected.equals(tool.inputSchema())
-                    || !DESCRIPTIONS.get(tool.name()).equals(tool.description())) {
+            boolean descriptionMatches = DESCRIPTIONS.get(tool.name()).equals(tool.description())
+                    || ("get_file_at_commit".equals(tool.name())
+                            && LEGACY_FILE_DESCRIPTION.equals(tool.description()));
+            if (!expected.equals(tool.inputSchema()) || !descriptionMatches) {
                 throw new SecurityException("Downstream schema or description changed");
             }
         }

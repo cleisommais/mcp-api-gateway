@@ -49,7 +49,7 @@ public final class GitHubMcpServer {
                                         arguments -> api.snapshot()),
                                 tool(
                                         "get_file_at_commit",
-                                        "Read a text file from this PR at its pinned head SHA"
+                                        "Read a text file from this PR at its pinned base or head SHA"
                                                 + " only.",
                                         fileSchema,
                                         arguments ->

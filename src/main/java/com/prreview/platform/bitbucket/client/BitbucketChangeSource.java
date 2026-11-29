@@ -158,13 +158,15 @@ public final class BitbucketChangeSource implements ChangeSource {
     public String fileAtCommit(String sha, String path) throws Exception {
         BitbucketApiClient.validatePath(path);
         if (pinned == null
-                || !pinned.headSha().equals(sha)
+                || !(pinned.headSha().equals(sha) || pinned.baseSha().equals(sha))
                 || pinned.files().stream()
                         .noneMatch(
                                 file ->
                                         file.path().equals(path)
-                                                && !file.status().equals("removed")))
-            throw new IllegalArgumentException("File read is outside the pinned PR head");
+                                                && !(pinned.headSha().equals(sha)
+                                                        ? file.status().equals("removed")
+                                                        : file.status().equals("added"))))
+            throw new IllegalArgumentException("File read is outside the pinned PR snapshot");
         String encodedPath =
                 String.join(
                         "/",

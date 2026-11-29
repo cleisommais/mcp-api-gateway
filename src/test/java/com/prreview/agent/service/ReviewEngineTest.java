@@ -133,6 +133,19 @@ public class ReviewEngineTest {
     }
 
     @Test
+    void suppliesDistinctPinnedBaseAndHeadContentToTheModel() throws Exception {
+        var report = new ReviewEngine(8192, 1).review(
+                new FakeSource(List.of(file("Example.java", PATCH, true)), true),
+                model((system, input) -> {
+                    var entry = Json.map(Json.list(Json.object(input).get("files")).getFirst());
+                    assertEquals("old();", entry.get("baseContent"));
+                    assertEquals("broken();", entry.get("headContent"));
+                    return "{\"summary\":\"OK\",\"findings\":[]}";
+                }));
+        assertEquals("complete", report.get("status"));
+    }
+
+    @Test
     void recordsInvalidSchemaAndTimeoutWithoutPretendingCoverageIsComplete() throws Exception {
         for (ReviewModel model :
                 List.of(

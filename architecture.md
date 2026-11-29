@@ -133,7 +133,7 @@ sequenceDiagram
 
 ### File and segment loop
 
-The engine enumerates the snapshot once, then orders executable code before configuration, tests and documentation. The default batch contains one file, or one segment of that file. A new file's complete added patch is reviewed when it fits. A modified file carries its before/after diff; immutable head and base contents supplement it only when the serialized context fits. Reads are cached by commit and path within the engine session.
+The engine enumerates the snapshot once, then orders executable code before configuration, tests and documentation. The default batch contains one file, or one segment of that file. A new file's complete added patch is reviewed when it fits. A modified file carries its before/after diff; immutable head and base contents supplement it only when the serialized context fits. The file-read tool accepts only the job's pinned base or head SHA; for forks, head reads use the source repository and base reads use the target repository. State and close operations remain head-scoped. Legacy head-only backends may leave base context unavailable, which is reported. Reads are cached by commit and path within the engine session.
 
 `PatchSegments` splits oversized unified diffs at source lines while preserving original old/new coordinates. It overlaps up to three nearby lines and packs adjacent hunks back into bounded contexts. Twenty-six small hunks can therefore occupy two calls instead of twenty-six. No changed line is intentionally dropped to make a prompt fit. Unsupported patches and oversized individual lines remain pending. Policy-excluded generated files and missing-patch image assets are explicitly reported as excluded; a missing source patch is not treated as reviewed.
 

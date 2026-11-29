@@ -42,7 +42,7 @@ public class GitLabChangeSourceTest {
                                                                                 StandardCharsets
                                                                                         .UTF_8)),
                                                 "commit_id",
-                                                HEAD,
+                                                uri.contains("ref=" + BASE) ? BASE : HEAD,
                                                 "file_path",
                                                 "src/new name.java"));
                             if (uri.contains("/diffs?")) {
@@ -74,13 +74,19 @@ public class GitLabChangeSourceTest {
             assertEquals("renamed", snapshot.files().getLast().status());
             assertEquals("43", snapshot.headRepository());
             assertEquals("hello", api.fileAtCommit(HEAD, "src/new name.java"));
+            assertEquals("hello", api.fileAtCommit(BASE, "src/new name.java"));
             assertTrue(
                     fixture.requests.contains(
                             "GET /projects/43/repository/files/src%2Fnew%20name.java?ref=" + HEAD));
+            assertTrue(
+                    fixture.requests.contains(
+                            "GET /projects/42/repository/files/src%2Fnew%20name.java?ref=" + BASE));
             assertTrue(api.isCurrent(snapshot));
+            int requestsBeforeForeignSha = fixture.requests.size();
             assertThrows(
                     IllegalArgumentException.class,
-                    () -> api.fileAtCommit(BASE, "src/new name.java"));
+                    () -> api.fileAtCommit("c".repeat(40), "src/new name.java"));
+            assertEquals(requestsBeforeForeignSha, fixture.requests.size());
             assertThrows(IllegalArgumentException.class, () -> api.fileAtCommit(HEAD, "../secret"));
             assertTrue(fixture.tokens.stream().allMatch("test-read-token"::equals));
         }

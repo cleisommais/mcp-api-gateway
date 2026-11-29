@@ -180,9 +180,13 @@ public final class McpGatewayService implements AutoCloseable {
                     throw new SecurityException("Job resource scope mismatch");
                 }
                 sha = job.snapshot().headSha();
-                if (!operation.equals("get_change_snapshot")
-                        && !sha.equals(Json.text(arguments, "sha"))) {
-                    throw new SecurityException("Commit is outside the pinned job scope");
+                if (!operation.equals("get_change_snapshot")) {
+                    String requestedSha = Json.text(arguments, "sha");
+                    boolean allowedBase = operation.equals("get_file_at_commit")
+                            && job.snapshot().baseSha().equals(requestedSha);
+                    if (!sha.equals(requestedSha) && !allowedBase)
+                        throw new SecurityException("Commit is outside the pinned job scope");
+                    sha = requestedSha;
                 }
                 Object result;
                 if (operation.equals("close_review")) {

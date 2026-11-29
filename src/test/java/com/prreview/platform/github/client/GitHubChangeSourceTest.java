@@ -72,6 +72,7 @@ public class GitHubChangeSourceTest {
         assertEquals(101, snapshot.files().size());
         assertTrue(snapshot.files().stream().allMatch(file -> file.patchComplete()));
         assertEquals("hello", api.fileAtCommit(snapshot.headSha(), "src/File.java"));
+        assertEquals("hello", api.fileAtCommit(snapshot.baseSha(), "src/File.java"));
         assertTrue(
                 paths.stream()
                         .anyMatch(
@@ -79,9 +80,14 @@ public class GitHubChangeSourceTest {
                                         path.equals(
                                                 "/repos/fork/repo/contents/src/File.java?ref="
                                                         + "b".repeat(40))));
+        assertTrue(
+                paths.stream().anyMatch(path -> path.equals(
+                        "/repos/owner/repo/contents/src/File.java?ref=" + "a".repeat(40))));
+        int requestsBeforeForeignSha = paths.size();
         assertThrows(
                 IllegalArgumentException.class,
-                () -> api.fileAtCommit("a".repeat(40), "src/File.java"));
+                () -> api.fileAtCommit("c".repeat(40), "src/File.java"));
+        assertEquals(requestsBeforeForeignSha, paths.size());
         assertThrows(
                 IllegalArgumentException.class,
                 () -> api.fileAtCommit(snapshot.headSha(), "../secret"));
