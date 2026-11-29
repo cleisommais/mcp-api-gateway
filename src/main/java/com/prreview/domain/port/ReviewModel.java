@@ -5,6 +5,19 @@ import com.prreview.domain.model.ModelGeneration;
 import java.util.Map;
 
 public interface ReviewModel {
+    record InputBudget(int contextTokens, int outputTokens, int marginTokens, long requestBytes) {
+        public boolean fits() {
+            return contextTokens > 0 && outputTokens >= 0 && marginTokens >= 0 && requestBytes >= 0
+                    && requestBytes <= (long) contextTokens - outputTokens - marginTokens;
+        }
+    }
+
+    /** Conservative transport-byte budget, or null when the implementation has no such profile. */
+    default InputBudget inputBudget(String system, String context, Map<String, Object> schema)
+            throws Exception {
+        return null;
+    }
+
     ModelGeneration generate(String system, String context, Map<String, Object> schema)
             throws Exception;
 

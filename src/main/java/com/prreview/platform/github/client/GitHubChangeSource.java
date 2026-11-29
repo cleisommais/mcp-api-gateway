@@ -161,12 +161,56 @@ public final class GitHubChangeSource {
 
     public PinnedFileExcerpt excerptAtCommit(String sha, String path, int line, int radius)
             throws Exception {
+        if (line < 1 || radius < 0 || radius > 24)
+            throw new IllegalArgumentException("Invalid excerpt range");
+        var result = new ArrayList<PinnedFileExcerpt.Line>();
+        String blob = scanPinnedBlob(sha, path, (number, text) -> {
+            if (Math.abs((long) line - number) <= radius)
+                result.add(new PinnedFileExcerpt.Line(number, text));
+        });
+        return new PinnedFileExcerpt(sha, path, blob, List.copyOf(result))
+                .checked(sha, path, line, radius);
+    }
+
+    public com.prreview.domain.model.PinnedLineProof uniqueLineAtCommit(
+            String sha, String path, int line, int originalLine, String literal, String evidence)
+            throws Exception {
+        if (line < 1 || originalLine < 1 || literal == null || evidence == null
+                || evidence.isBlank() || !literal.strip().equals(evidence.strip())
+                || literal.indexOf('\n') >= 0 || literal.indexOf('\r') >= 0
+                || evidence.indexOf('\n') >= 0 || evidence.indexOf('\r') >= 0
+                || literal.getBytes(StandardCharsets.UTF_8).length > 16_000
+                || evidence.getBytes(StandardCharsets.UTF_8).length > 16_000
+                || Json.write(Map.of("sha", sha, "path", path, "line", line,
+                        "originalLine", originalLine, "literal", literal, "evidence", evidence))
+                        .getBytes(StandardCharsets.UTF_8).length > 120_000)
+            throw new IllegalArgumentException("Invalid line proof request");
+        int[] matches = {0};
+        boolean[] target = {false};
+        boolean[] originalPartial = {false};
+        String normalizedEvidence = evidence.strip();
+        String blob = scanPinnedBlob(sha, path, (number, text) -> {
+            if (number == originalLine && !text.strip().equals(normalizedEvidence)
+                    && text.contains(normalizedEvidence))
+                originalPartial[0] = true;
+            if (text.strip().equals(normalizedEvidence)) matches[0]++;
+            if (number == line && text.equals(literal)) target[0] = true;
+        });
+        return new com.prreview.domain.model.PinnedLineProof(sha, path, blob, line, originalLine,
+                target[0] && matches[0] == 1 && !originalPartial[0])
+                .checked(sha, path, line, originalLine);
+    }
+
+    @FunctionalInterface
+    private interface BlobLineConsumer {
+        void accept(int number, String text);
+    }
+
+    private String scanPinnedBlob(String sha, String path, BlobLineConsumer consumer) throws Exception {
         if (pinned == null || !pinned.headSha().equals(sha)
                 || pinned.files().stream().noneMatch(f -> f.path().equals(path)
                         && !"removed".equals(f.status())))
-            throw new IllegalArgumentException("Excerpt requires a pinned changed-file head");
-        if (line < 1 || radius < 0 || radius > 24)
-            throw new IllegalArgumentException("Invalid excerpt range");
+            throw new IllegalArgumentException("Blob scan requires a pinned changed-file head");
         var file = Json.map(get("repos/" + pinned.headRepository() + "/contents/"
                 + encodePath(path) + "?ref=" + sha));
         if (!"file".equals(file.get("type")) || !"base64".equals(file.get("encoding"))
@@ -213,7 +257,6 @@ public final class GitHubChangeSource {
         }
         var bytes = new CountingInput(Base64.getDecoder().wrap(
                 new java.io.ByteArrayInputStream(clean.toString().getBytes(StandardCharsets.US_ASCII))));
-        var result = new ArrayList<PinnedFileExcerpt.Line>();
         var buffer = new StringBuilder();
         int number = 1;
         boolean lastNewline = false;
@@ -226,11 +269,9 @@ public final class GitHubChangeSource {
             while ((c = reader.read()) != -1) {
                 if (c == 0) throw new IOException("Binary blob not supported");
                 if (c == '\n') {
-                    if (Math.abs((long) line - number) <= radius) {
-                        String text = buffer.toString();
-                        result.add(new PinnedFileExcerpt.Line(number,
-                                text.endsWith("\r") ? text.substring(0, text.length() - 1) : text));
-                    }
+                    String text = buffer.toString();
+                    consumer.accept(number,
+                            text.endsWith("\r") ? text.substring(0, text.length() - 1) : text);
                     number++;
                     buffer.setLength(0);
                     lastNewline = true;
@@ -241,17 +282,14 @@ public final class GitHubChangeSource {
                 }
             }
         }
-        if ((buffer.length() > 0 || lastNewline || number == 1)
-                && Math.abs((long) line - number) <= radius) {
+        if (buffer.length() > 0 || lastNewline || number == 1) {
             String text = buffer.toString();
-            result.add(new PinnedFileExcerpt.Line(number,
-                    text.endsWith("\r") ? text.substring(0, text.length() - 1) : text));
+            consumer.accept(number, text.endsWith("\r") ? text.substring(0, text.length() - 1) : text);
         }
         if (bytes.count != size
                 || !java.util.HexFormat.of().formatHex(digest.digest()).equals(blob))
             throw new IOException("Pinned blob integrity mismatch");
-        return new PinnedFileExcerpt(sha, path, blob, List.copyOf(result))
-                .checked(sha, path, line, radius);
+        return blob;
     }
 
     public boolean isCurrent() throws Exception {

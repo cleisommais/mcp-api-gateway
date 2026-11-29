@@ -177,6 +177,99 @@ public class CandidateVerifierTest {
     }
 
     @Test
+    void verifierBudgetDropsOptionalHeadContextButPreservesPatchAndCandidate() throws Exception {
+        String head = "broken();\n" + "padding\n".repeat(2_900);
+        String context = Json.write(Map.of("files", List.of(Map.of(
+                "path", "A.java", "patch", PATCH))));
+        var blind = Map.of("file", "A.java", "line", 1, "evidence", "broken();",
+                "claim", finding.get("claim"));
+        var formerlyAllowed = Map.of("change", Json.object(context), "candidates", List.of(blind),
+                "pinnedHeadContext", Map.of("A.java", Map.of("complete", true, "content", head)),
+                "pinnedRelatedContext", Map.of(), "pinnedContractOperations", List.of(),
+                "contractContextIncomplete", false, "relatedContextIncomplete", false);
+        assertFalse(Json.write(formerlyAllowed).getBytes(java.nio.charset.StandardCharsets.UTF_8).length < 26_172);
+        var estimator = new com.prreview.agent.provider.OllamaModelClient(
+                java.net.URI.create("http://127.0.0.1:1/"), "fixture", 32768,
+                java.time.Duration.ofSeconds(1), false, 4096);
+        var calls = new AtomicInteger();
+        var backend = new ReviewModel() {
+            public String name() { return "budgeted-fixture"; }
+            public InputBudget inputBudget(String system, String input, Map<String, Object> schema) throws Exception {
+                return estimator.inputBudget(system, input, schema);
+            }
+            public ModelGeneration generate(String system, String input, Map<String, Object> schema) throws Exception {
+                calls.incrementAndGet();
+                assertTrue(inputBudget(system, input, schema).fits());
+                var payload = Json.object(input);
+                assertEquals(Json.object(context), payload.get("change"));
+                assertEquals(List.of(blind), payload.get("candidates"));
+                var headContext = Json.map(Json.map(payload.get("pinnedHeadContext")).get("A.java"));
+                assertEquals(false, headContext.get("complete"));
+                assertTrue(headContext.get("locations").toString().contains("1: broken();"));
+                return new ModelGeneration(decision("uncertain"), 1, 1, 1);
+            }
+        };
+        var checker = new JsonRetryModel(backend, "verifier", new java.util.ArrayList<>());
+        var model = new CandidateVerifier(model(primary(List.of(finding))), checker, 32768 - 4096);
+        model.setSource(path -> head);
+        var output = model.generate("review", context, ReviewEngine.SCHEMA);
+        assertEquals(1, calls.get());
+        assertTrue(Json.list(Json.object(output.content()).get("findings")).isEmpty());
+        var report = reportFor(model, output);
+        assertEquals("partial", report.get("status"));
+        var batch = Json.map(Json.list(Json.map(report.get("verification")).get("batches")).getFirst());
+        var budget = Json.map(batch.get("requestBudget"));
+        assertEquals(true, budget.get("includesRetry"));
+        assertTrue(((Number) budget.get("requestBytes")).longValue() + 4096 + 1024 <= 32768);
+    }
+
+    @Test
+    void verifierBudgetRetainsMandatoryOversizeWithoutCallingVerifier() throws Exception {
+        String context = Json.write(Map.of("files", List.of(Map.of(
+                "path", "A.java", "patch", PATCH + "\n " + "x".repeat(24_000)))));
+        var blind = Map.of("file", "A.java", "line", 1, "evidence", "broken();",
+                "claim", finding.get("claim"));
+        var formerlyAllowed = Map.of("change", Json.object(context), "candidates", List.of(blind),
+                "pinnedHeadContext", Map.of(), "pinnedRelatedContext", Map.of(),
+                "pinnedContractOperations", List.of(), "contractContextIncomplete", false,
+                "relatedContextIncomplete", false);
+        assertTrue(Json.write(formerlyAllowed).getBytes(java.nio.charset.StandardCharsets.UTF_8).length < 26_172);
+        var estimator = new com.prreview.agent.provider.OllamaModelClient(
+                java.net.URI.create("http://127.0.0.1:1/"), "fixture", 32768,
+                java.time.Duration.ofSeconds(1), false, 4096);
+        var checker = new ReviewModel() {
+            public String name() { return "must-not-run"; }
+            public InputBudget inputBudget(String system, String input, Map<String, Object> schema) throws Exception {
+                return estimator.inputBudget(system, input, schema);
+            }
+            public ModelGeneration generate(String system, String input, Map<String, Object> schema) {
+                fail("Oversized mandatory change must not reach the verifier"); return null;
+            }
+        };
+        var model = new CandidateVerifier(model(primary(List.of(finding))), checker, 32768 - 4096);
+        model.setSource(path -> "broken();");
+        var output = model.generate("review", context, ReviewEngine.SCHEMA);
+        var report = reportFor(model, output);
+        assertEquals("partial", report.get("status"));
+        assertTrue(Json.list(report.get("findings")).isEmpty());
+        var batch = Json.map(Json.list(Json.map(report.get("verification")).get("batches")).getFirst());
+        assertEquals("context-budget-exceeded; original context preserved", batch.get("failureDetail"));
+        assertEquals(finding.get("evidence"),
+                Json.map(Json.list(batch.get("primaryFindings")).getFirst()).get("evidence"));
+    }
+
+    private Map<String, Object> reportFor(CandidateVerifier model, ModelGeneration generated) throws Exception {
+        var report = new java.util.LinkedHashMap<String, Object>();
+        report.put("status", "complete");
+        report.put("findings", Json.object(generated.content()).get("findings"));
+        report.put("coverage", List.of(Map.of("file", "A.java", "status", "analyzed")));
+        report.put("fileReviews", Map.of());
+        report.put("warnings", new java.util.ArrayList<String>());
+        model.annotate(report);
+        return report;
+    }
+
+    @Test
     void mixedInvalidEvidenceCannotBypassVerificationForTheOtherCandidates() throws Exception {
         var invalid = new java.util.LinkedHashMap<>(finding);
         invalid.put("line", 99);
@@ -571,6 +664,8 @@ public class CandidateVerifierTest {
         for (var result : List.of(
                 checkRepair(patch, "other();\nbroken();", "A.java", 33, "broken();", false, "supported"),
                 checkRepair(patch, "other();\n  broken();", "A.java", 33, "broken();", true, "supported"),
+                checkRepair("@@ -0,0 +1,2 @@\n+other();\n+  broken();",
+                        "other();\n  broken();", "A.java", 33, "broken();", true, "supported"),
                 checkRepair(patch, "other();\nmissing();", "A.java", 33, "broken();", true, "supported"),
                 checkRepair(patch, "other();\nbroken();\nunchanged();\nbroken();", "A.java", 33, "broken();", true, "supported"),
                 checkRepair(patch, null, "A.java", 33, "broken();", true, "supported"),
@@ -586,6 +681,71 @@ public class CandidateVerifierTest {
             var batch = Json.map(Json.list(Json.map(result.report().get("verification")).get("batches")).getFirst());
             assertNotNull(batch.get("failureDetail"));
         }
+    }
+
+    @Test
+    void githubWhitespaceMatchesMustAlsoBeUniqueInsideSelectedSegment() throws Exception {
+        var candidate = new java.util.LinkedHashMap<>(finding);
+        candidate.put("line", 33);
+        var verifier = new ReviewModel() {
+            public String name() { return "must-not-run"; }
+            public ModelGeneration generate(String system, String input, Map<String, Object> schema) {
+                fail("Ambiguous selected lines must not reach verification");
+                return null;
+            }
+        };
+        var model = new CandidateVerifier(model(primary(List.of(candidate))), verifier, 4000);
+        model.setSource(path -> "broken();\n  broken();",
+                (path, line, radius) -> { throw new java.io.IOException(); },
+                (path, line, original, literal, evidence) -> {
+                    fail("Ambiguous selected lines must not reach the proof provider");
+                    return false;
+                }, List.of(), List.of("A.java"));
+        String context = Json.write(Map.of("files", List.of(Map.of("path", "A.java",
+                "patch", "@@ -0,0 +1,2 @@\n+broken();\n+  broken();"))));
+        var result = model.generate("review", context, ReviewEngine.SCHEMA);
+        assertTrue(Json.list(Json.object(result.content()).get("findings")).isEmpty());
+        var report = new java.util.LinkedHashMap<String, Object>();
+        report.put("status", "complete");
+        report.put("findings", List.of());
+        report.put("coverage", List.of(Map.of("file", "A.java", "status", "analyzed")));
+        report.put("fileReviews", Map.of());
+        report.put("warnings", new java.util.ArrayList<String>());
+        model.annotate(report);
+        assertEquals("partial", report.get("status"));
+    }
+
+    @Test
+    void legacyCoordinateRepairKeepsLiteralUniquenessSemantics() throws Exception {
+        var result = checkRepair("@@ -0,0 +1,2 @@\n+other();\n+broken();",
+                "other();\nbroken();\n  broken();", "A.java", 33, "broken();", true, "supported");
+        assertEquals(1, result.verifierCalls());
+        assertEquals("complete", result.report().get("status"));
+    }
+
+    @Test
+    void githubWhitespaceRepairRejectsMultilineEvidence() throws Exception {
+        var candidate = new java.util.LinkedHashMap<>(finding);
+        candidate.put("line", 33);
+        candidate.put("evidence", "\nbroken();\n");
+        var verifier = new ReviewModel() {
+            public String name() { return "must-not-run"; }
+            public ModelGeneration generate(String system, String input, Map<String, Object> schema) {
+                fail("Multiline evidence must not reach verification");
+                return null;
+            }
+        };
+        var model = new CandidateVerifier(model(primary(List.of(candidate))), verifier, 4000);
+        model.setSource(path -> "other();\nbroken();",
+                (path, line, radius) -> { throw new java.io.IOException(); },
+                (path, line, original, literal, evidence) -> {
+                    fail("Multiline evidence must not reach the proof provider");
+                    return false;
+                }, List.of(), List.of("A.java"));
+        String context = Json.write(Map.of("files", List.of(Map.of("path", "A.java",
+                "patch", "@@ -0,0 +1,2 @@\n+other();\n+broken();"))));
+        assertTrue(Json.list(Json.object(model.generate("review", context, ReviewEngine.SCHEMA)
+                .content()).get("findings")).isEmpty());
     }
 
     @Test

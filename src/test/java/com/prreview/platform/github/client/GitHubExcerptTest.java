@@ -36,6 +36,8 @@ class GitHubExcerptTest {
             assertEquals(HEAD, result.sha());
             assertTrue(Json.write(result).getBytes(StandardCharsets.UTF_8).length < 128_000);
             assertTrue(requests.stream().anyMatch(path -> path.contains("/repos/fork/repo/contents/")));
+            assertTrue(source.uniqueLineAtCommit(HEAD, "file.txt", 20_001, 19_999,
+                    "ação 😀", "ação 😀").unique());
             response.set(blob(("x".repeat(8191) + "é😀\n" + "filler\n".repeat(20_000))
                     .getBytes(StandardCharsets.UTF_8)));
             assertTrue(source.excerptAtCommit(HEAD, "file.txt", 1, 0)
@@ -87,6 +89,75 @@ class GitHubExcerptTest {
             assertTrue(assertThrows(IOException.class,
                     () -> source.excerptAtCommit(HEAD, "file.txt", 1, 0))
                     .getMessage().contains("response exceeded"));
+        }
+    }
+
+    @Test
+    void uniqueLineProofScansCompleteLargeBlobAndRejectsAmbiguityOrCorruption() throws Exception {
+        String prefix = "padding\n".repeat(5110);
+        String suffix = "padding\n".repeat(201) + "other\n" + "padding\n".repeat(15_000);
+        String literal = "    uniquelyQuoted();";
+        String evidence = "uniquelyQuoted();";
+        byte[] content = (prefix + literal + "\n" + suffix).getBytes(StandardCharsets.UTF_8);
+        assertTrue(content.length > 128_000);
+        var response = new AtomicReference<>(blob(content));
+        var requests = new ArrayList<String>();
+        try (var fixture = new Fixture(response, requests)) {
+            var source = fixture.source();
+            source.snapshot();
+            var proof = source.uniqueLineAtCommit(HEAD, "file.txt", 5111, 5313, literal, evidence);
+            assertTrue(proof.unique());
+            assertEquals(HEAD, proof.sha());
+            assertEquals(blob(content).get("sha"), proof.blobSha());
+            assertEquals(5111, proof.line());
+            assertEquals(5313, proof.originalLine());
+            assertFalse(Json.write(proof).contains(evidence));
+            assertTrue(Json.write(proof).getBytes(StandardCharsets.UTF_8).length < 1000);
+            assertFalse(source.uniqueLineAtCommit(HEAD, "file.txt", 5112, 5313, literal, evidence).unique());
+            assertFalse(source.uniqueLineAtCommit(HEAD, "file.txt", 5111, 5313, "missing", "missing").unique());
+            assertFalse(source.uniqueLineAtCommit(HEAD, "file.txt", 5111, 5313, evidence, evidence).unique());
+
+            response.set(blob((prefix + literal + "\n" + suffix + "\t" + evidence + "\n")
+                    .getBytes(StandardCharsets.UTF_8)));
+            assertFalse(source.uniqueLineAtCommit(HEAD, "file.txt", 5111, 5313, literal, evidence).unique());
+            response.set(blob((prefix + literal + "\n" + "padding\n".repeat(201)
+                    + "prefix " + evidence + " suffix\n" + "padding\n".repeat(15_000))
+                    .getBytes(StandardCharsets.UTF_8)));
+            assertFalse(source.uniqueLineAtCommit(HEAD, "file.txt", 5111, 5313, literal, evidence).unique());
+            assertFalse(source.uniqueLineAtCommit(HEAD, "file.txt", 5111, 5313,
+                    literal, "  " + evidence + "  ").unique());
+
+            var corrupt = new java.util.HashMap<>(blob(content));
+            corrupt.put("sha", "0".repeat(40));
+            response.set(corrupt);
+            assertThrows(IOException.class,
+                    () -> source.uniqueLineAtCommit(HEAD, "file.txt", 5111, 5313, literal, evidence));
+            corrupt = new java.util.HashMap<>(blob(content));
+            String encoded = (String) corrupt.get("content");
+            corrupt.put("content", encoded.substring(0, encoded.length() - 4));
+            response.set(corrupt);
+            assertThrows(IOException.class,
+                    () -> source.uniqueLineAtCommit(HEAD, "file.txt", 5111, 5313, literal, evidence));
+            response.set(blob(new byte[]{(byte) 0xc3, 0x28}));
+            assertThrows(IOException.class,
+                    () -> source.uniqueLineAtCommit(HEAD, "file.txt", 5111, 5313, literal, evidence));
+            response.set(blob("x".repeat(1_600_000).getBytes(StandardCharsets.UTF_8)));
+            assertThrows(IOException.class,
+                    () -> source.uniqueLineAtCommit(HEAD, "file.txt", 5111, 5313, literal, evidence));
+            response.set(blob(("x".repeat(128_001) + "\n").getBytes(StandardCharsets.UTF_8)));
+            assertThrows(IOException.class,
+                    () -> source.uniqueLineAtCommit(HEAD, "file.txt", 5111, 5313, literal, evidence));
+            int before = requests.size();
+            assertThrows(IllegalArgumentException.class,
+                    () -> source.uniqueLineAtCommit("c".repeat(40), "file.txt", 5111, 5313, literal, evidence));
+            assertThrows(IllegalArgumentException.class,
+                    () -> source.uniqueLineAtCommit(HEAD, "other.txt", 5111, 5313, literal, evidence));
+            assertThrows(IllegalArgumentException.class,
+                    () -> source.uniqueLineAtCommit(HEAD, "file.txt", 5111, 5313, "x".repeat(16_001), "x".repeat(16_001)));
+            assertThrows(IllegalArgumentException.class,
+                    () -> source.uniqueLineAtCommit(HEAD, "file.txt", 5111, 5313,
+                            "\u0001".repeat(16_000), "\u0001".repeat(16_000)));
+            assertEquals(before, requests.size());
         }
     }
 

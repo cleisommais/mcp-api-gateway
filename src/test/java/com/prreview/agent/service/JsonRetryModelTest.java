@@ -8,6 +8,22 @@ import java.util.concurrent.atomic.AtomicInteger;
 import org.junit.jupiter.api.Test;
 
 class JsonRetryModelTest {
+    @Test void budgetReservesTheActualRetryInstructionBeforeTheFirstCall() throws Exception {
+        var delegate = new ReviewModel() {
+            public String name() { return "fixture"; }
+            public InputBudget inputBudget(String system, String input, Map<String, Object> schema) {
+                return new InputBudget(100, 0, 0,
+                        (system + input).getBytes(java.nio.charset.StandardCharsets.UTF_8).length);
+            }
+            public ModelGeneration generate(String system, String input, Map<String, Object> schema) {
+                fail("Budget estimation must not call the model"); return null;
+            }
+        };
+        var model = new JsonRetryModel(delegate, "verifier", new ArrayList<>());
+        assertTrue(delegate.inputBudget("policy", "input", Map.of()).fits());
+        assertFalse(model.inputBudget("policy", "input", Map.of()).fits());
+    }
+
     @Test void retriesOnlyMalformedJsonOnceAndPreservesObservedUsage() throws Exception {
         for (boolean recover : List.of(true, false)) {
             var calls = new AtomicInteger();

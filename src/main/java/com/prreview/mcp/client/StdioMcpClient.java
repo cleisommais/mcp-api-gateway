@@ -41,6 +41,13 @@ public final class StdioMcpClient implements ChangeSource {
     public StdioMcpClient(
             String platform, String repository, int number, Map<String, String> environment,
             boolean excerpts) {
+        this(platform, repository, number, environment, excerpts, false);
+    }
+
+    public StdioMcpClient(
+            String platform, String repository, int number, Map<String, String> environment,
+            boolean excerpts, boolean uniqueLine) {
+        if (uniqueLine && !excerpts) throw new IllegalArgumentException("Line proofs require excerpts");
         if (excerpts && !platform.equals("github"))
             throw new IllegalArgumentException("Excerpts are GitHub-only");
         String mainClass =
@@ -64,7 +71,8 @@ public final class StdioMcpClient implements ChangeSource {
                                 mainClass,
                                 repository,
                                 Integer.toString(number)),
-                                excerpts ? java.util.stream.Stream.of("--excerpt-v1") : java.util.stream.Stream.empty())
+                                excerpts ? java.util.stream.Stream.of(uniqueLine ? "--unique-line-v1" : "--excerpt-v1")
+                                        : java.util.stream.Stream.empty())
                                 .toArray(String[]::new))
                         .env(environment)
                         .build();
@@ -93,6 +101,7 @@ public final class StdioMcpClient implements ChangeSource {
             var expected = new java.util.HashSet<>(
                     Set.of("get_change_snapshot", "get_file_at_commit", "get_change_state"));
             if (excerpts) expected.add("get_file_excerpt");
+            if (uniqueLine) expected.add("check_unique_line");
             if (!names.equals(expected)) {
                 throw new IllegalStateException("Unexpected MCP catalog");
             }
@@ -126,6 +135,16 @@ public final class StdioMcpClient implements ChangeSource {
             throws Exception {
         return Json.read(Json.write(call("get_file_excerpt",
                 Map.of("sha", sha, "path", path, "line", line, "radius", radius))), new TypeRef<>() {});
+    }
+
+    @Override
+    public com.prreview.domain.model.PinnedLineProof uniqueLineAtCommit(
+            String sha, String path, int line, int originalLine, String literal, String evidence)
+            throws Exception {
+        com.prreview.domain.model.PinnedLineProof result = Json.read(Json.write(call("check_unique_line",
+                Map.of("sha", sha, "path", path, "line", line, "originalLine", originalLine,
+                        "literal", literal, "evidence", evidence))), new TypeRef<>() {});
+        return result.checked(sha, path, line, originalLine);
     }
 
     @Override

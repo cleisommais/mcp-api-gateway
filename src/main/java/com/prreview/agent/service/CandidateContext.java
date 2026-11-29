@@ -7,12 +7,22 @@ import java.util.regex.Pattern;
 
 /** Bounded, immutable pinned evidence for verifying candidates outside a diff segment. */
 final class CandidateContext {
+    static final class ContextBudgetExceeded extends java.io.IOException {
+        ContextBudgetExceeded() {
+            super("Verifier context exceeds the conservative request budget");
+        }
+    }
     @FunctionalInterface interface Reader { String read(String path) throws Exception; }
     @FunctionalInterface interface Excerpter {
         com.prreview.domain.model.PinnedFileExcerpt read(String path, int line, int radius) throws Exception;
     }
+    @FunctionalInterface interface LineProver {
+        boolean check(String path, int line, int originalLine, String literal, String evidence) throws Exception;
+    }
+    @FunctionalInterface interface InputFits { boolean test(String input) throws Exception; }
     private final Reader reader;
     private final Excerpter excerpter;
+    private final LineProver lineProver;
     private final List<String> contracts;
     private final Set<String> repositoryPaths;
     private final Map<String, String> cache = new HashMap<>();
@@ -25,8 +35,13 @@ final class CandidateContext {
         this(reader, null, contracts, repositoryPaths);
     }
     CandidateContext(Reader reader, Excerpter excerpter, List<String> contracts, List<String> repositoryPaths) {
+        this(reader, excerpter, null, contracts, repositoryPaths);
+    }
+    CandidateContext(Reader reader, Excerpter excerpter, LineProver lineProver,
+            List<String> contracts, List<String> repositoryPaths) {
         this.reader = reader;
         this.excerpter = excerpter;
+        this.lineProver = lineProver;
         this.contracts = List.copyOf(contracts);
         this.repositoryPaths = Set.copyOf(repositoryPaths);
     }
@@ -36,6 +51,13 @@ final class CandidateContext {
     }
 
     String input(String context, List<?> candidates, int budget, List<?> retrievalHints) throws Exception {
+        return input(context, candidates, budget, retrievalHints, input -> true);
+    }
+
+    String input(String context, List<?> candidates, int budget, List<?> retrievalHints,
+            InputFits requestFits) throws Exception {
+        InputFits fitsInput = input -> input.getBytes(StandardCharsets.UTF_8).length <= budget
+                && requestFits.test(input);
         unavailableCandidates.clear();
         unavailableReasons.clear();
         if (candidates.size() > 20) throw new java.io.IOException("Too many candidates");
@@ -51,6 +73,7 @@ final class CandidateContext {
         // Reserve both flags before selecting optional context; true is shorter than false.
         payload.put("contractContextIncomplete", false);
         payload.put("relatedContextIncomplete", false);
+        if (!fits(payload, fitsInput)) throw new ContextBudgetExceeded();
         var hints = new StringBuilder();
         for (Object item : retrievalHints) {
             var finding = Json.map(item);
@@ -74,10 +97,10 @@ final class CandidateContext {
                     entry.put("resolvedReferences", referenceContext.references());
                     if (!referenceContext.complete()) payload.put("contractContextIncomplete", true);
                     operations.add(entry);
-                    if (!fits(payload, budget)) {
+                    if (!fits(payload, fitsInput)) {
                         entry.remove("resolvedReferences");
                         payload.put("contractContextIncomplete", true);
-                        if (!fits(payload, budget)) operations.removeLast();
+                        if (!fits(payload, fitsInput)) operations.removeLast();
                     }
                 }
             } catch (Exception unavailable) {
@@ -93,7 +116,7 @@ final class CandidateContext {
                 content = read(path);
             } catch (Exception unavailable) {
                 if (excerpter == null) throw unavailable;
-                addExcerptContext(payload, heads, path, candidates, budget);
+                addExcerptContext(payload, heads, path, candidates, fitsInput);
                 continue;
             }
             String[] lines = content.split("\n", -1);
@@ -108,7 +131,7 @@ final class CandidateContext {
             }
 
             heads.put(path, Map.of("complete", true, "content", content));
-            if (fits(payload, budget)) continue;
+            if (fits(payload, fitsInput)) continue;
             heads.remove(path);
             var symbols = new LinkedHashSet<String>();
             addRetrievalSymbols(symbols, retrievalHints, path);
@@ -121,9 +144,9 @@ final class CandidateContext {
             for (int radius : List.of(24, 12, 6, 2)) {
                 head.put("locations", locations(lines, positions, radius));
                 head.put("locationRadius", radius);
-                if (fits(payload, budget)) { located = true; break; }
+                if (fits(payload, fitsInput)) { located = true; break; }
             }
-            if (!located) throw new java.io.IOException("Candidate location context exceeds the verification budget");
+            if (!located) throw new ContextBudgetExceeded();
             for (String symbol : symbols) {
                 var matches = new ArrayList<Integer>();
                 var pattern = Pattern.compile("(?<![A-Za-z0-9_$])" + Pattern.quote(symbol) + "(?![A-Za-z0-9_$])");
@@ -144,23 +167,26 @@ final class CandidateContext {
                     excerpts.add(text.toString());
                 }
                 evidence.put(symbol, Map.of("matchingLines", matches.size(), "excerpts", excerpts));
-                if (!fits(payload, budget)) evidence.remove(symbol);
+                if (!fits(payload, fitsInput)) evidence.remove(symbol);
             }
-            if (!fits(payload, budget)) throw new java.io.IOException("Verification context exceeds the input budget");
+            if (!fits(payload, fitsInput)) throw new ContextBudgetExceeded();
         }
+        if (!candidates.isEmpty() && unavailableCandidates.size() == candidates.size()
+                && unavailableReasons.values().stream().allMatch("context-budget-exceeded"::equals))
+            throw new ContextBudgetExceeded();
         if (!candidates.isEmpty() && unavailableCandidates.size() == candidates.size())
             throw new java.io.IOException("All candidate locations are unavailable");
-        addImportedDeclarations(payload, relatedContext, candidates, retrievalHints, budget);
+        addImportedDeclarations(payload, relatedContext, candidates, retrievalHints, fitsInput);
         if (Boolean.FALSE.equals(payload.get("contractContextIncomplete")))
             payload.remove("contractContextIncomplete");
         if (Boolean.FALSE.equals(payload.get("relatedContextIncomplete")))
             payload.remove("relatedContextIncomplete");
-        if (!fits(payload, budget)) throw new java.io.IOException("Verification context exceeds the input budget");
+        if (!fits(payload, fitsInput)) throw new ContextBudgetExceeded();
         return Json.write(payload);
     }
 
     private void addExcerptContext(Map<String, Object> payload, Map<String, Object> heads,
-            String path, List<?> candidates, int budget) throws Exception {
+            String path, List<?> candidates, InputFits fitsInput) throws Exception {
         var related = new ArrayList<Integer>();
         for (int i = 0; i < candidates.size(); i++)
             if (path.equals(Json.map(candidates.get(i)).get("file"))) related.add(i);
@@ -175,7 +201,7 @@ final class CandidateContext {
         heads.put(path, head);
         payload.put("relatedContextIncomplete", true);
         excerptPaths.add(path);
-        if (!fits(payload, budget)) throw new java.io.IOException("Verification context exceeds the input budget");
+        if (!fits(payload, fitsInput)) throw new ContextBudgetExceeded();
         for (int index : related) {
             var candidate = Json.map(candidates.get(index));
             int line = ((Number) candidate.get("line")).intValue();
@@ -195,7 +221,7 @@ final class CandidateContext {
                         text.append(entry.number()).append(": ").append(entry.text()).append('\n');
                     locations.add(text.toString());
                     missing.remove(Integer.valueOf(index));
-                    if (fits(payload, budget)) {
+                    if (fits(payload, fitsInput)) {
                         available = true;
                         break;
                     }
@@ -214,6 +240,7 @@ final class CandidateContext {
     }
 
     boolean usesExcerpt(String path) { return excerptPaths.contains(path); }
+    boolean canProveLine() { return lineProver != null; }
     boolean unavailableCandidate(int index) { return unavailableCandidates.contains(index); }
     String unavailableReason(int index) { return unavailableReasons.get(index); }
     List<Integer> unavailableCandidateIndices() { return unavailableCandidates.stream().sorted().toList(); }
@@ -240,21 +267,41 @@ final class CandidateContext {
     }
 
     boolean hasUniqueExactLine(String path, int line, int originalLine, String evidence) throws Exception {
-        String[] lines = read(path).split("\n", -1);
+        return hasUniqueExactLine(path, line, originalLine, evidence, evidence);
+    }
+
+    boolean hasUniqueExactLine(String path, int line, int originalLine, String literal, String evidence)
+            throws Exception {
+        if (literal == null || evidence == null || evidence.isBlank()
+                || !literal.strip().equals(evidence.strip())) return false;
+        if (lineProver != null)
+            return lineProver.check(path, line, originalLine, literal, evidence);
+        String content;
+        try {
+            content = read(path);
+        } catch (Exception unavailable) {
+            if (lineProver == null) throw unavailable;
+            return lineProver.check(path, line, originalLine, literal, evidence);
+        }
+        String[] lines = content.split("\n", -1);
         if (line < 1 || line > lines.length) return false;
         if (originalLine >= 1 && originalLine <= lines.length) {
             String original = lines[originalLine - 1];
             if (original.endsWith("\r")) original = original.substring(0, original.length() - 1);
-            if (!original.equals(evidence) && original.contains(evidence)) return false;
+            if (lineProver == null
+                    ? !original.equals(evidence) && original.contains(evidence)
+                    : !original.strip().equals(evidence.strip()) && original.contains(evidence.strip()))
+                return false;
         }
         int matches = 0;
         boolean atLine = false;
         for (int i = 0; i < lines.length; i++) {
             String actual = lines[i];
             if (actual.endsWith("\r")) actual = actual.substring(0, actual.length() - 1);
-            if (actual.equals(evidence)) {
+            if (lineProver == null ? actual.equals(evidence)
+                    : actual.strip().equals(evidence.strip())) {
                 matches++;
-                if (i == line - 1) atLine = true;
+                if (i == line - 1 && actual.equals(literal)) atLine = true;
                 if (matches > 1) return false;
             }
         }
@@ -326,7 +373,7 @@ final class CandidateContext {
             Map<String, Object> related,
             List<?> candidates,
             List<?> retrievalHints,
-            int budget) throws Exception {
+            InputFits fitsInput) throws Exception {
         var candidatePaths = new HashSet<String>();
         for (Object value : candidates) candidatePaths.add(Json.text(Json.map(value), "file"));
         var hints = new StringBuilder();
@@ -370,7 +417,7 @@ final class CandidateContext {
                     continue;
                 }
                 related.put(importedPath, Map.of("complete", false, "declarations", excerpts));
-                if (!fits(payload, budget)) {
+                if (!fits(payload, fitsInput)) {
                     related.remove(importedPath);
                     payload.put("relatedContextIncomplete", true);
                 }
@@ -510,7 +557,7 @@ final class CandidateContext {
         return content;
     }
 
-    private static boolean fits(Object value, int budget) throws Exception {
-        return Json.write(value).getBytes(StandardCharsets.UTF_8).length <= budget;
+    private static boolean fits(Object value, InputFits fitsInput) throws Exception {
+        return fitsInput.test(Json.write(value));
     }
 }

@@ -151,6 +151,13 @@ public final class ReviewWorker {
                                 }
 
                                 @Override
+                                public com.prreview.domain.model.PinnedLineProof uniqueLineAtCommit(
+                                        String sha, String path, int line, int originalLine,
+                                        String literal, String evidence) throws Exception {
+                                    return source.uniqueLineAtCommit(sha, path, line, originalLine, literal, evidence);
+                                }
+
+                                @Override
                                 public boolean isCurrent(ChangeSnapshot snap) throws Exception {
                                     return source.isCurrent(snap);
                                 }

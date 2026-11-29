@@ -118,37 +118,10 @@ public final class OllamaModelClient implements ReviewModel {
     @Override
     public ModelGeneration generate(String system, String input, Map<String, Object> schema)
             throws Exception {
-        Object orderedSchema = canonical(schema);
-        var response =
-                request(
-                        "api/chat",
-                        Map.of(
-                                "model",
-                                model,
-                                "stream",
-                                false,
-                                "think",
-                                thinking,
-                                "messages",
-                                List.of(
-                                        Map.of(
-                                                "role",
-                                                "system",
-                                                "content",
-                                                system
-                                                        + "\nRequired output JSON schema:\n"
-                                                        + Json.write(orderedSchema)),
-                                        Map.of("role", "user", "content", input)),
-                                "format",
-                                orderedSchema,
-                                "options",
-                                Map.of(
-                                        "temperature",
-                                        0,
-                                        "num_ctx",
-                                        context,
-                                        "num_predict",
-                                        outputTokens)));
+        var payload = chatPayload(system, input, schema);
+        if (!budget(payload).fits())
+            throw new IOException("Model request exceeds the conservative context budget; request not sent");
+        var response = request("api/chat", payload);
         if (!Boolean.TRUE.equals(response.get("done"))
                 || "length".equals(response.get("done_reason"))) {
             throw new IncompleteGeneration(
@@ -163,6 +136,30 @@ public final class OllamaModelClient implements ReviewModel {
                 number(response, "prompt_eval_count"),
                 number(response, "eval_count"),
                 loadMillis(response));
+    }
+
+    @Override
+    public InputBudget inputBudget(String system, String input, Map<String, Object> schema)
+            throws Exception {
+        return budget(chatPayload(system, input, schema));
+    }
+
+    private InputBudget budget(Map<String, Object> payload) throws Exception {
+        return new InputBudget(context, outputTokens, 1024,
+                Json.write(payload).getBytes(java.nio.charset.StandardCharsets.UTF_8).length);
+    }
+
+    private Map<String, Object> chatPayload(String system, String input, Map<String, Object> schema)
+            throws Exception {
+        Object orderedSchema = canonical(schema);
+        return Map.of(
+                "model", model, "stream", false, "think", thinking,
+                "messages", List.of(
+                        Map.of("role", "system", "content",
+                                system + "\nRequired output JSON schema:\n" + Json.write(orderedSchema)),
+                        Map.of("role", "user", "content", input)),
+                "format", orderedSchema,
+                "options", Map.of("temperature", 0, "num_ctx", context, "num_predict", outputTokens));
     }
 
     private static Long loadMillis(Map<String, Object> response) {

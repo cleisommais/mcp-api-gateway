@@ -49,6 +49,35 @@ public class OllamaModelClientTest {
     }
 
     @Test
+    void budgetsTheActualEscapedRequestIncludingBothSchemaCopiesAndRejectsOversize() throws Exception {
+        var captured = new AtomicReference<Map<String, Object>>();
+        start(captured, 200, "stop");
+        var model = new OllamaModelClient(
+                URI.create("http://127.0.0.1:" + server.getAddress().getPort() + "/"),
+                "fake", 32768, Duration.ofSeconds(2), false, 4096);
+        String system = "instruction ".repeat(30);
+        String input = "é\\\"\n".repeat(200);
+        var budget = model.inputBudget(system, input, ReviewEngine.SCHEMA);
+        assertTrue(budget.fits());
+        model.generate(system, input, ReviewEngine.SCHEMA);
+        assertEquals(Json.write(captured.get()).getBytes(StandardCharsets.UTF_8).length, budget.requestBytes());
+        assertEquals(32768, budget.contextTokens());
+        assertEquals(4096, budget.outputTokens());
+        assertEquals(1024, budget.marginTokens());
+        assertTrue(budget.requestBytes() > input.getBytes(StandardCharsets.UTF_8).length
+                + system.getBytes(StandardCharsets.UTF_8).length
+                + Json.write(ReviewEngine.SCHEMA).getBytes(StandardCharsets.UTF_8).length);
+
+        captured.set(null);
+        String historicallyAllowed = "x".repeat(26_172);
+        var over = model.inputBudget("i".repeat(4_339), historicallyAllowed, ReviewEngine.SCHEMA);
+        assertFalse(over.fits());
+        assertThrows(java.io.IOException.class,
+                () -> model.generate("i".repeat(4_339), historicallyAllowed, ReviewEngine.SCHEMA));
+        assertNull(captured.get(), "An oversized request must not reach the provider");
+    }
+
+    @Test
     void rejectsTruncatedGeneration() throws Exception {
         var model = start(new AtomicReference<>(), 200, "length");
         var error =

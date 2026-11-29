@@ -104,35 +104,10 @@ public final class OpenAiModelClient implements ReviewModel {
     @Override
     public ModelGeneration generate(String system, String context, Map<String, Object> schema)
             throws Exception {
-        var payload =
-                Map.of(
-                        "model",
-                        model,
-                        "instructions",
-                        system,
-                        "input",
-                        context,
-                        "store",
-                        false,
-                        "reasoning",
-                        Map.of("effort", reasoning),
-                        "max_output_tokens",
-                        outputTokens,
-                        "service_tier",
-                        "default",
-                        "text",
-                        Map.of(
-                                "format",
-                                Map.of(
-                                        "type",
-                                        "json_schema",
-                                        "name",
-                                        "pr_review",
-                                        "strict",
-                                        true,
-                                        "schema",
-                                        schema)));
+        var payload = requestPayload(system, context, schema);
         String body = Json.write(payload);
+        if (!budget(body).fits())
+            throw new IOException("Model request exceeds the conservative context budget; request not sent");
         // Byte-based input allowance plus framing margin; 1.25 covers the documented cache-write
         // input premium.
         BigDecimal reserved =
@@ -165,6 +140,7 @@ public final class OpenAiModelClient implements ReviewModel {
                                     + response.statusCode()
                                     + "; no retry or fallback was attempted");
                 }
+
                 byte[] bytes = input.readNBytes(256_001);
                 if (bytes.length > 256_000)
                     throw new IOException("OpenAI response exceeded the byte limit");
@@ -238,6 +214,24 @@ public final class OpenAiModelClient implements ReviewModel {
         } finally {
             budget.record(reservation, outcome, usage);
         }
+    }
+
+    @Override
+    public InputBudget inputBudget(String system, String context, Map<String, Object> schema)
+            throws Exception {
+        return budget(Json.write(requestPayload(system, context, schema)));
+    }
+
+    private InputBudget budget(String body) {
+        return new InputBudget(32768, outputTokens, 1024, body.getBytes(StandardCharsets.UTF_8).length);
+    }
+
+    private Map<String, Object> requestPayload(String system, String context, Map<String, Object> schema) {
+        return Map.of("model", model, "instructions", system, "input", context, "store", false,
+                "reasoning", Map.of("effort", reasoning), "max_output_tokens", outputTokens,
+                "service_tier", "default",
+                "text", Map.of("format", Map.of("type", "json_schema", "name", "pr_review",
+                        "strict", true, "schema", schema)));
     }
 
     private static long number(Map<String, Object> value, String name) throws IOException {

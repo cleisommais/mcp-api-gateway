@@ -18,7 +18,8 @@ public final class GitHubMcpServer {
     private GitHubMcpServer() {}
 
     public static void main(String[] args) throws Exception {
-        if (args.length != 2 && !(args.length == 3 && "--excerpt-v1".equals(args[2])))
+        if (args.length != 2 && !(args.length == 3
+                && java.util.Set.of("--excerpt-v1", "--unique-line-v1").contains(args[2])))
             throw new IllegalArgumentException("Expected repository and PR number");
         var api = new GitHubChangeSource(args[0], Integer.parseInt(args[1]));
         var empty =
@@ -49,6 +50,20 @@ public final class GitHubMcpServer {
                                     boundedInteger(arguments.get("radius"), 0, 24));
                         }));
         if (args.length == 2) tools.clear();
+        if (args.length == 3 && "--unique-line-v1".equals(args[2])) {
+            tools.add(tool("check_unique_line",
+                    com.prreview.mcpgateway.config.ReviewToolCatalog.UNIQUE_LINE_DESCRIPTION,
+                    com.prreview.mcpgateway.config.ReviewToolCatalog.UNIQUE_LINE,
+                    arguments -> {
+                        if (!arguments.keySet().equals(java.util.Set.of(
+                                "sha", "path", "line", "originalLine", "literal", "evidence")))
+                            throw new IllegalArgumentException("Invalid line proof arguments");
+                        return api.uniqueLineAtCommit(Json.text(arguments, "sha"), Json.text(arguments, "path"),
+                                boundedInteger(arguments.get("line"), 1, Integer.MAX_VALUE),
+                                boundedInteger(arguments.get("originalLine"), 1, Integer.MAX_VALUE),
+                                Json.text(arguments, "literal"), Json.text(arguments, "evidence"));
+                    }));
+        }
         tools.addAll(List.of(
                 tool("get_change_snapshot",
                         "Read metadata and all available file patches, pinning base/head SHAs.",

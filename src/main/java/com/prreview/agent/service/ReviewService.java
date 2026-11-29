@@ -113,7 +113,7 @@ public final class ReviewService implements AutoCloseable {
                     new CandidateVerifier(
                             primary,
                             create(true),
-                            32768 - verifierOutput - 2500);
+                            32768 - verifierOutput);
             model = verified;
         } else model = primary;
     }
@@ -215,8 +215,17 @@ public final class ReviewService implements AutoCloseable {
             }
 
             @Override
+            public InputBudget inputBudget(String system, String input, Map<String, Object> schema)
+                    throws Exception {
+                return delegate.inputBudget(system, input, schema);
+            }
+
+            @Override
             public ModelGeneration generate(String system, String input, Map<String, Object> schema)
                     throws Exception {
+                var inputBudget = delegate.inputBudget(system, input, schema);
+                if (inputBudget != null && !inputBudget.fits())
+                    throw new IOException("Model request exceeds the conservative context budget; request not sent");
                 long remaining = deadline - System.nanoTime();
                 if (calls >= maxCalls || remaining <= 0)
                     throw new IOException(
@@ -240,6 +249,12 @@ public final class ReviewService implements AutoCloseable {
                         Json.write(schema)
                                 .getBytes(java.nio.charset.StandardCharsets.UTF_8)
                                 .length);
+                if (inputBudget != null) {
+                    attempt.put("requestBytes", inputBudget.requestBytes());
+                    attempt.put("contextTokenLimit", inputBudget.contextTokens());
+                    attempt.put("outputTokenLimit", inputBudget.outputTokens());
+                    attempt.put("contextMarginTokens", inputBudget.marginTokens());
+                }
                 progress(role, "running", input);
                 long started = System.nanoTime();
                 var future =
@@ -292,6 +307,9 @@ public final class ReviewService implements AutoCloseable {
                     path -> source.fileAtCommit(snapshot.headSha(), path),
                     (path, line, radius) -> source.excerptAtCommit(snapshot.headSha(), path, line, radius)
                             .checked(snapshot.headSha(), path, line, radius),
+                    !"github".equals(snapshot.platform()) ? null : (path, line, originalLine, literal, evidence) ->
+                            source.uniqueLineAtCommit(snapshot.headSha(), path, line, originalLine, literal, evidence)
+                                    .checked(snapshot.headSha(), path, line, originalLine).unique(),
                     snapshot.files().stream()
                             .map(com.prreview.domain.model.FileChange::path)
                             .filter(path -> path.endsWith("openapi.json"))

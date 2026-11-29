@@ -33,6 +33,8 @@ public final class GatewayMcpClient implements ChangeSource {
     private final String secret;
     private McpSyncClient excerptClient;
     private boolean excerptUnavailable;
+    private McpSyncClient proofClient;
+    private boolean proofUnavailable;
     private ChangeSnapshot pinned;
 
     public GatewayMcpClient(URI endpoint, String secret, String repository, int number) {
@@ -176,6 +178,56 @@ public final class GatewayMcpClient implements ChangeSource {
     }
 
     @Override
+    public com.prreview.domain.model.PinnedLineProof uniqueLineAtCommit(
+            String sha, String path, int line, int originalLine, String literal, String evidence)
+            throws Exception {
+        if (!platform.equals("github") || proofUnavailable)
+            throw new IOException("Pinned line proofs unavailable");
+        if (proofClient == null) {
+            var transport = HttpClientStreamableHttpTransport.builder(endpoint.toString())
+                    .endpoint("/mcp-v3")
+                    .requestBuilder(HttpRequest.newBuilder().header("Authorization", "Bearer " + secret))
+                    .build();
+            var candidate = McpClient.sync(transport).initializationTimeout(Duration.ofSeconds(15))
+                    .requestTimeout(Duration.ofMinutes(3)).build();
+            try {
+                var profile = candidate.initialize();
+                if (!"review-mcp-gateway".equals(profile.serverInfo().name())
+                        || !"0.5.0".equals(profile.serverInfo().version())
+                        || !"2025-11-25".equals(profile.protocolVersion()))
+                    throw new IOException("Unknown line proof profile");
+                var tools = candidate.listTools().tools().stream()
+                        .filter(t -> t.name().equals("github.check_unique_line")).toList();
+                if (tools.size() != 1 || !tools.getFirst().inputSchema().equals(
+                        com.prreview.mcpgateway.config.ReviewToolCatalog.schemas(Set.of("github"), true, true)
+                                .get("github.check_unique_line")))
+                    throw new IOException("Unknown line proof catalog");
+                proofClient = candidate;
+            } catch (Exception error) {
+                proofUnavailable = true;
+                candidate.closeGracefully();
+                throw new IOException("Pinned line proofs unavailable", error);
+            }
+        }
+        var args = scope(true);
+        args.put("sha", sha);
+        args.put("path", path);
+        args.put("line", line);
+        args.put("originalLine", originalLine);
+        args.put("literal", literal);
+        args.put("evidence", evidence);
+        if (Json.write(args).getBytes(java.nio.charset.StandardCharsets.UTF_8).length > 120_000)
+            throw new IOException("Pinned line proof request exceeds limit");
+        var response = proofClient.callTool(McpSchema.CallToolRequest.builder("github.check_unique_line")
+                .arguments(args).build());
+        if (Boolean.TRUE.equals(response.isError()) || response.structuredContent() == null)
+            throw new IOException("Pinned line proof failed");
+        com.prreview.domain.model.PinnedLineProof proof = Json.read(
+                Json.write(response.structuredContent()), new TypeRef<>() {});
+        return proof.checked(sha, path, line, originalLine);
+    }
+
+    @Override
     public boolean isCurrent(ChangeSnapshot snapshot) throws Exception {
         return Boolean.TRUE.equals(
                 Json.map(call(platform + ".get_change_state", scope(true))).get("current"));
@@ -217,6 +269,7 @@ public final class GatewayMcpClient implements ChangeSource {
                             + " jobs.");
         } finally {
             if (excerptClient != null) excerptClient.closeGracefully();
+            if (proofClient != null) proofClient.closeGracefully();
             client.closeGracefully();
         }
     }

@@ -102,6 +102,11 @@ public final class CandidateVerifier implements ReviewModel {
         contextReader = new CandidateContext(reader, excerpter, contracts, repositoryPaths);
     }
 
+    void setSource(CandidateContext.Reader reader, CandidateContext.Excerpter excerpter,
+            CandidateContext.LineProver lineProver, List<String> contracts, List<String> repositoryPaths) {
+        contextReader = new CandidateContext(reader, excerpter, lineProver, contracts, repositoryPaths);
+    }
+
     public CandidateVerifier(ReviewModel primary, ReviewModel verifier, int inputBytes) {
         this.primary = primary;
         this.verifier = verifier;
@@ -170,7 +175,8 @@ other for other claims, or uncertain if unclear. Both classifications are requir
                 try {
                     ReviewEngine.validateFinding(candidate, selected);
                 } catch (IllegalArgumentException invalid) {
-                    var repair = contextReader == null ? null : repairCoordinate(candidate, selected, i);
+                    var repair = contextReader == null ? null
+                            : repairCoordinate(candidate, selected, i, contextReader.canProveLine());
                     if (repair == null) throw invalid;
                     ReviewEngine.validateFinding(candidate, selected);
                     repairs.add(repair);
@@ -230,6 +236,8 @@ other for other claims, or uncertain if unclear. Both classifications are requir
                     unique = contextReader.hasUniqueExactLine(
                             Json.text(candidate, "file"), ((Number) candidate.get("line")).intValue(),
                             ((Number) repair.get("originalLine")).intValue(),
+                            selected.get(Json.text(candidate, "file"))
+                                    .get(((Number) candidate.get("line")).intValue()),
                             Json.text(candidate, "evidence"));
                 } catch (Exception unavailable) {
                     record.put("failureDetail", "Pinned head unavailable for repaired coordinate");
@@ -240,35 +248,7 @@ other for other claims, or uncertain if unclear. Both classifications are requir
                     throw new java.io.IOException("Repaired coordinate not unique in pinned head");
                 }
             }
-            String verificationInput =
-                    contextReader == null
-                            ? Json.write(Map.of(
-                                    "change", Json.object(context),
-                                    "candidates", blindCandidates))
-                            : contextReader.input(context, blindCandidates, inputBytes, candidates);
-            var verificationPayload = Json.object(verificationInput);
-            if (contextReader != null)
-                record.put("contextUnavailableCandidates", contextReader.unavailableCandidateIndices());
-            record.put(
-                    "contractOperations",
-                    Json.list(verificationPayload.getOrDefault("pinnedContractOperations", List.of()))
-                            .size());
-            record.put(
-                    "contractContextIncomplete",
-                    Boolean.TRUE.equals(verificationPayload.get("contractContextIncomplete")));
-            record.put(
-                    "relatedContextIncomplete",
-                    Boolean.TRUE.equals(verificationPayload.get("relatedContextIncomplete")));
-            if (verificationInput.getBytes(java.nio.charset.StandardCharsets.UTF_8).length
-                    > inputBytes) {
-                record.put("failureDetail", "context-budget-exceeded; original context preserved");
-                throw new java.io.IOException(
-                        "Verifier context would exceed the input budget; original context was not"
-                                + " truncated");
-            }
-            checked =
-                    verifier.generate(
-                            """
+            String verifierSystem = """
 Independently inspect the SAME pinned change at each candidate location. The candidate list
 contains only file, line, exact evidence, and a concise objective defect claim; it does not contain
 the primary reviewer's supporting explanation or proposed severity. The claim is an allegation,
@@ -314,9 +294,46 @@ LOW = minor limited impact; MEDIUM = incorrect ordinary-use results; HIGH = repe
 operation failure or significant data loss; CRITICAL = demonstrated security boundary compromise
 or widespread catastrophic data loss. Do not assume an exploit or deployment context.
 Explain concrete evidence. Do not invent requirements or add findings. Return only the decision schema.
-""",
-                            verificationInput,
-                            SCHEMA);
+""";
+            CandidateContext.InputFits requestFits = input -> {
+                var budget = verifier.inputBudget(verifierSystem, input, SCHEMA);
+                return budget == null || budget.fits();
+            };
+            String verificationInput =
+                    contextReader == null
+                            ? Json.write(Map.of(
+                                    "change", Json.object(context),
+                                    "candidates", blindCandidates))
+                            : contextReader.input(context, blindCandidates, inputBytes, candidates, requestFits);
+            var verificationPayload = Json.object(verificationInput);
+            if (contextReader != null)
+                record.put("contextUnavailableCandidates", contextReader.unavailableCandidateIndices());
+            record.put(
+                    "contractOperations",
+                    Json.list(verificationPayload.getOrDefault("pinnedContractOperations", List.of()))
+                            .size());
+            record.put(
+                    "contractContextIncomplete",
+                    Boolean.TRUE.equals(verificationPayload.get("contractContextIncomplete")));
+            record.put(
+                    "relatedContextIncomplete",
+                    Boolean.TRUE.equals(verificationPayload.get("relatedContextIncomplete")));
+            if (verificationInput.getBytes(java.nio.charset.StandardCharsets.UTF_8).length
+                    > inputBytes || !requestFits.test(verificationInput)) {
+                record.put("failureDetail", "context-budget-exceeded; original context preserved");
+                throw new java.io.IOException(
+                        "Verifier context would exceed the input budget; original context was not"
+                                + " truncated");
+            }
+            var requestBudget = verifier.inputBudget(verifierSystem, verificationInput, SCHEMA);
+            if (requestBudget != null)
+                record.put("requestBudget", Map.of(
+                        "requestBytes", requestBudget.requestBytes(),
+                        "contextTokens", requestBudget.contextTokens(),
+                        "outputTokens", requestBudget.outputTokens(),
+                        "marginTokens", requestBudget.marginTokens(),
+                        "includesRetry", verifier instanceof JsonRetryModel));
+            checked = verifier.generate(verifierSystem, verificationInput, SCHEMA);
             var response = Json.object(checked.content());
             if (!response.keySet().equals(Set.of("decisions")))
                 throw new IllegalArgumentException("Invalid verifier root");
@@ -418,6 +435,8 @@ Explain concrete evidence. Do not invent requirements or add findings. Return on
             incomplete = true;
             record.put("status", "verification-failed");
             record.put("failure", error.getClass().getSimpleName());
+            if (error instanceof CandidateContext.ContextBudgetExceeded)
+                record.put("failureDetail", "context-budget-exceeded; original context preserved");
             record.putIfAbsent("failureDetail", "Verifier response or pinned context could not be validated.");
             var withheld = new LinkedHashMap<>(output);
             withheld.put("findings", List.of());
@@ -435,16 +454,20 @@ Explain concrete evidence. Do not invent requirements or add findings. Return on
     }
 
     private static Map<String, Object> repairCoordinate(
-            Map<String, Object> candidate, Map<String, Map<Integer, String>> selected, int index) {
+            Map<String, Object> candidate, Map<String, Map<Integer, String>> selected, int index,
+            boolean allowOuterWhitespace) {
         if (!(candidate.get("file") instanceof String path)
                 || !(candidate.get("evidence") instanceof String evidence)
                 || evidence.isBlank()
+                || evidence.indexOf('\n') >= 0 || evidence.indexOf('\r') >= 0
                 || !(candidate.get("line") instanceof Integer || candidate.get("line") instanceof Long))
             return null;
         long original = ((Number) candidate.get("line")).longValue();
         if (original < 1 || original > Integer.MAX_VALUE || !selected.containsKey(path)) return null;
         var matches = selected.get(path).entrySet().stream()
-                .filter(entry -> entry.getValue().equals(evidence)).toList();
+                .filter(entry -> allowOuterWhitespace
+                        ? entry.getValue().strip().equals(evidence.strip())
+                        : entry.getValue().equals(evidence)).toList();
         if (matches.size() != 1 || matches.getFirst().getKey() == original) return null;
         int corrected = matches.getFirst().getKey();
         candidate.put("line", corrected);

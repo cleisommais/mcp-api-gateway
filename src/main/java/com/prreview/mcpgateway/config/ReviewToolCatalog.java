@@ -38,6 +38,18 @@ public final class ReviewToolCatalog {
                             "path", Map.of("type", "string", "minLength", 1),
                             "line", Map.of("type", "integer", "minimum", 1),
                             "radius", Map.of("type", "integer", "minimum", 0, "maximum", 24)));
+    public static final String UNIQUE_LINE_DESCRIPTION =
+            "Prove a complete literal line unique in a fully verified pinned changed-file head blob.";
+    public static final Map<String, Object> UNIQUE_LINE =
+            Map.of("type", "object", "additionalProperties", false,
+                    "required", List.of("sha", "path", "line", "originalLine", "literal", "evidence"),
+                    "properties", Map.of(
+                            "sha", Map.of("type", "string", "pattern", "^[a-f0-9]{40}$"),
+                            "path", Map.of("type", "string", "minLength", 1),
+                            "line", Map.of("type", "integer", "minimum", 1),
+                            "originalLine", Map.of("type", "integer", "minimum", 1),
+                            "literal", Map.of("type", "string", "minLength", 1, "maxLength", 16000),
+                            "evidence", Map.of("type", "string", "minLength", 1, "maxLength", 16000)));
     private static final Map<String, String> DESCRIPTIONS =
             Map.of(
                     "get_change_snapshot",
@@ -52,15 +64,26 @@ public final class ReviewToolCatalog {
     }
 
     public static void validate(List<McpSchema.Tool> tools, boolean excerpts) {
+        validate(tools, excerpts, false);
+    }
+
+    public static void validate(List<McpSchema.Tool> tools, boolean excerpts, boolean uniqueLine) {
+        if (uniqueLine && !excerpts) throw new IllegalArgumentException("Line proofs require excerpts");
         var names = tools.stream()
                         .map(McpSchema.Tool::name)
                         .collect(Collectors.toSet());
         var expectedNames = new java.util.HashSet<>(DESCRIPTIONS.keySet());
         if (excerpts) expectedNames.add("get_file_excerpt");
+        if (uniqueLine) expectedNames.add("check_unique_line");
         if (tools.size() != expectedNames.size() || !names.equals(expectedNames)) {
             throw new SecurityException("Downstream catalog changed");
         }
         for (var tool : tools) {
+            if (tool.name().equals("check_unique_line")) {
+                if (!UNIQUE_LINE.equals(tool.inputSchema()) || !UNIQUE_LINE_DESCRIPTION.equals(tool.description()))
+                    throw new SecurityException("Downstream line proof catalog changed");
+                continue;
+            }
             if (tool.name().equals("get_file_excerpt")) {
                 if (!EXCERPT.equals(tool.inputSchema()) || !EXCERPT_DESCRIPTION.equals(tool.description()))
                     throw new SecurityException("Downstream excerpt catalog changed");
@@ -85,6 +108,12 @@ public final class ReviewToolCatalog {
     }
 
     public static Map<String, Map<String, Object>> schemas(Set<String> platforms, boolean excerpts) {
+        return schemas(platforms, excerpts, false);
+    }
+
+    public static Map<String, Map<String, Object>> schemas(
+            Set<String> platforms, boolean excerpts, boolean uniqueLine) {
+        if (uniqueLine && !excerpts) throw new IllegalArgumentException("Line proofs require excerpts");
         var identity =
                 Map.<String, Object>of(
                         "jobId",
@@ -127,6 +156,15 @@ public final class ReviewToolCatalog {
                 result.put("github.get_file_excerpt", Map.of(
                         "type", "object", "properties", properties,
                         "required", List.of("jobId", "repository", "number", "sha", "path", "line", "radius"),
+                        "additionalProperties", false));
+            }
+            if (uniqueLine && platform.equals("github")) {
+                var properties = new LinkedHashMap<>(identity);
+                properties.putAll(com.prreview.common.json.Json.map(UNIQUE_LINE.get("properties")));
+                result.put("github.check_unique_line", Map.of(
+                        "type", "object", "properties", properties,
+                        "required", List.of("jobId", "repository", "number", "sha", "path",
+                                "line", "originalLine", "literal", "evidence"),
                         "additionalProperties", false));
             }
         }

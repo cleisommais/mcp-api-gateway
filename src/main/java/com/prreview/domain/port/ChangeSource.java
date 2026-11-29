@@ -13,6 +13,12 @@ public interface ChangeSource extends AutoCloseable {
         throw new java.io.IOException("Pinned file excerpts are unavailable");
     }
 
+    default com.prreview.domain.model.PinnedLineProof uniqueLineAtCommit(
+            String sha, String path, int line, int originalLine, String literal, String evidence)
+            throws Exception {
+        throw new java.io.IOException("Pinned line proofs are unavailable");
+    }
+
     boolean isCurrent(ChangeSnapshot snapshot) throws Exception;
 
     @Override

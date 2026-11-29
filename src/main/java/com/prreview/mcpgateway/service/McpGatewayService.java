@@ -71,7 +71,7 @@ public final class McpGatewayService implements AutoCloseable {
             var environment = backendEnvironment(registration, System.getenv());
             var source =
                     new StdioMcpClient(registration.platform(), repository, number, environment,
-                            registration.platform().equals("github"));
+                            registration.platform().equals("github"), registration.platform().equals("github"));
             return new Backend() {
                 @Override
                 public void verifyCatalog() {
@@ -82,7 +82,8 @@ public final class McpGatewayService implements AutoCloseable {
                             || !registration.protocol().equals(initialized.protocolVersion())) {
                         throw new SecurityException("Downstream version/protocol changed");
                     }
-                    ReviewToolCatalog.validate(source.catalog(), registration.platform().equals("github"));
+                    ReviewToolCatalog.validate(source.catalog(), registration.platform().equals("github"),
+                            registration.platform().equals("github"));
                 }
 
                 @Override
@@ -99,6 +100,13 @@ public final class McpGatewayService implements AutoCloseable {
                 public com.prreview.domain.model.PinnedFileExcerpt excerptAtCommit(
                         String sha, String path, int line, int radius) throws Exception {
                     return source.excerptAtCommit(sha, path, line, radius);
+                }
+
+                @Override
+                public com.prreview.domain.model.PinnedLineProof uniqueLineAtCommit(
+                        String sha, String path, int line, int originalLine, String literal, String evidence)
+                        throws Exception {
+                    return source.uniqueLineAtCommit(sha, path, line, originalLine, literal, evidence);
                 }
 
                 @Override
@@ -145,7 +153,7 @@ public final class McpGatewayService implements AutoCloseable {
         try {
             if (!config.principal().equals(principal))
                 throw new SecurityException("Unknown workload identity");
-            var schema = ReviewToolCatalog.schemas(Set.of("github", "gitlab", "bitbucket"), true).get(tool);
+            var schema = ReviewToolCatalog.schemas(Set.of("github", "gitlab", "bitbucket"), true, true).get(tool);
             if (schema == null) throw new SecurityException("Tool is not approved");
             if (!arguments.keySet().equals(Json.map(schema.get("properties")).keySet()))
                 throw new SecurityException("Unexpected or missing arguments");
@@ -237,6 +245,29 @@ public final class McpGatewayService implements AutoCloseable {
                                     var excerpt = job.backend().excerptAtCommit(sha, path, line, radius);
                                     if (excerpt == null) throw new java.io.IOException("Missing excerpt");
                                     yield excerpt.checked(sha, path, line, radius);
+                                }
+                                case "check_unique_line" -> {
+                                    String path = Json.text(arguments, "path");
+                                    validatePath(path);
+                                    if (job.snapshot().files().stream().noneMatch(f ->
+                                            f.path().equals(path) && !"removed".equals(f.status())))
+                                        throw new SecurityException("File outside pinned change");
+                                    int line = boundedInteger(arguments.get("line"), 1, Integer.MAX_VALUE);
+                                    int originalLine = boundedInteger(arguments.get("originalLine"), 1, Integer.MAX_VALUE);
+                                    String literal = Json.text(arguments, "literal");
+                                    String evidence = Json.text(arguments, "evidence");
+                                    if (literal.isBlank() || evidence.isBlank()
+                                            || literal.indexOf('\n') >= 0 || literal.indexOf('\r') >= 0
+                                            || evidence.indexOf('\n') >= 0 || evidence.indexOf('\r') >= 0
+                                            || !literal.strip().equals(evidence.strip())
+                                            || Json.write(arguments).getBytes(java.nio.charset.StandardCharsets.UTF_8).length > 120_000
+                                            || literal.getBytes(java.nio.charset.StandardCharsets.UTF_8).length > 16_000
+                                            || evidence.getBytes(java.nio.charset.StandardCharsets.UTF_8).length > 16_000)
+                                        throw new SecurityException("Invalid line proof request");
+                                    var proof = job.backend().uniqueLineAtCommit(
+                                            sha, path, line, originalLine, literal, evidence);
+                                    if (proof == null) throw new java.io.IOException("Missing line proof");
+                                    yield proof.checked(sha, path, line, originalLine);
                                 }
                                 default -> throw new SecurityException("Tool is not approved");
                             };
