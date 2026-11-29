@@ -17,7 +17,7 @@ import java.util.Set;
 public final class CandidateVerifier implements ReviewModel {
     static final String PRIMARY_CLASSIFICATION_VERSION = "claim-classification-v1";
     static final String VERIFIER_PROMPT_VERSION = "candidate-verifier-v1";
-    static final String VERIFICATION_CONTRACT_VERSION = "candidate-verification-v1";
+    static final String VERIFICATION_CONTRACT_VERSION = "candidate-verification-v2";
     private static final List<String> CLAIM_TYPES =
             List.of("multiple_occurrences", "other", "uncertain");
     private static final List<String> CLAIM_NATURES =
@@ -95,6 +95,11 @@ public final class CandidateVerifier implements ReviewModel {
     void setSource(
             CandidateContext.Reader reader, List<String> contracts, List<String> repositoryPaths) {
         contextReader = new CandidateContext(reader, contracts, repositoryPaths);
+    }
+
+    void setSource(CandidateContext.Reader reader, CandidateContext.Excerpter excerpter,
+            List<String> contracts, List<String> repositoryPaths) {
+        contextReader = new CandidateContext(reader, excerpter, contracts, repositoryPaths);
     }
 
     public CandidateVerifier(ReviewModel primary, ReviewModel verifier, int inputBytes) {
@@ -242,6 +247,8 @@ other for other claims, or uncertain if unclear. Both classifications are requir
                                     "candidates", blindCandidates))
                             : contextReader.input(context, blindCandidates, inputBytes, candidates);
             var verificationPayload = Json.object(verificationInput);
+            if (contextReader != null)
+                record.put("contextUnavailableCandidates", contextReader.unavailableCandidateIndices());
             record.put(
                     "contractOperations",
                     Json.list(verificationPayload.getOrDefault("pinnedContractOperations", List.of()))
@@ -354,23 +361,43 @@ Explain concrete evidence. Do not invent requirements or add findings. Return on
                         && nature.equals(claimNatures.get(index))
                         && !type.equals("uncertain")
                         && !Set.of("uncertain", "test_assertion_change").contains(nature);
-                String evidenceStatus = eligible ? "verified" : "classification-or-verdict-not-eligible";
-                if (eligible && type.equals("multiple_occurrences"))
-                    eligible = contextReader != null
-                            && contextReader.verifyOccurrences(
-                                    Json.map(candidates.get(index)), occurrences, verificationPayload);
-                else if (eligible) eligible = occurrences.isEmpty();
-                if (!eligible && evidenceStatus.equals("verified"))
-                    evidenceStatus = "multiple-occurrence-evidence-unverified";
-                if (eligible && nature.equals("runtime"))
-                    eligible = !Json.text(causal, "trigger").isBlank()
-                            && !Json.text(causal, "executionPath").isBlank()
-                            && !Json.text(causal, "effect").isBlank() && contextReader != null
-                            && contextReader.verifyRuntimeEvidence(runtimeEvidence, verificationPayload);
-                else if (eligible) eligible = runtimeEvidence.isEmpty();
-                if (!eligible && evidenceStatus.equals("verified"))
-                    evidenceStatus = "runtime-evidence-unverified";
-                evidenceChecks.add(Map.of("index", index, "status", evidenceStatus));
+                boolean candidateUnavailable = contextReader != null && contextReader.unavailableCandidate(index);
+                if (candidateUnavailable) eligible = false;
+                boolean excerptInsufficient = eligible && contextReader != null
+                        && contextReader.usesExcerpt(Json.text(Json.map(candidates.get(index)), "file"))
+                        && !type.equals("multiple_occurrences");
+                if (excerptInsufficient) eligible = false;
+                String evidenceStatus = eligible ? "verified"
+                        : candidateUnavailable ? "candidate-context-unavailable"
+                        : excerptInsufficient ? "partial-excerpt-insufficient"
+                        : "classification-or-verdict-not-eligible";
+                String evidenceFailure = candidateUnavailable ? contextReader.unavailableReason(index) : null;
+                try {
+                    if (eligible && type.equals("multiple_occurrences"))
+                        eligible = contextReader != null
+                                && contextReader.verifyOccurrences(
+                                        Json.map(candidates.get(index)), occurrences, verificationPayload);
+                    else if (eligible) eligible = occurrences.isEmpty();
+                    if (!eligible && evidenceStatus.equals("verified"))
+                        evidenceStatus = "multiple-occurrence-evidence-unverified";
+                    if (eligible && nature.equals("runtime"))
+                        eligible = !Json.text(causal, "trigger").isBlank()
+                                && !Json.text(causal, "executionPath").isBlank()
+                                && !Json.text(causal, "effect").isBlank() && contextReader != null
+                                && contextReader.verifyRuntimeEvidence(runtimeEvidence, verificationPayload);
+                    else if (eligible) eligible = runtimeEvidence.isEmpty();
+                    if (!eligible && evidenceStatus.equals("verified"))
+                        evidenceStatus = "runtime-evidence-unverified";
+                } catch (Exception unavailable) {
+                    eligible = false;
+                    evidenceStatus = "pinned-evidence-unavailable";
+                    evidenceFailure = unavailable.getClass().getSimpleName();
+                }
+                var evidenceCheck = new LinkedHashMap<String, Object>();
+                evidenceCheck.put("index", index);
+                evidenceCheck.put("status", evidenceStatus);
+                if (evidenceFailure != null) evidenceCheck.put("failure", evidenceFailure);
+                evidenceChecks.add(evidenceCheck);
                 if (eligible) supported.add(candidates.get(index));
                 else incomplete = true;
             }

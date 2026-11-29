@@ -2,6 +2,7 @@ package com.prreview.mcp.client;
 
 import com.prreview.common.json.Json;
 import com.prreview.domain.model.ChangeSnapshot;
+import com.prreview.domain.model.PinnedFileExcerpt;
 import com.prreview.domain.port.ChangeSource;
 import com.prreview.mcp.server.github.GitHubMcpServer;
 
@@ -34,6 +35,14 @@ public final class StdioMcpClient implements ChangeSource {
 
     public StdioMcpClient(
             String platform, String repository, int number, Map<String, String> environment) {
+        this(platform, repository, number, environment, false);
+    }
+
+    public StdioMcpClient(
+            String platform, String repository, int number, Map<String, String> environment,
+            boolean excerpts) {
+        if (excerpts && !platform.equals("github"))
+            throw new IllegalArgumentException("Excerpts are GitHub-only");
         String mainClass =
                 switch (platform) {
                     case "github" -> GitHubMcpServer.class.getName();
@@ -42,10 +51,11 @@ public final class StdioMcpClient implements ChangeSource {
                             com.prreview.mcp.server.bitbucket.BitbucketMcpServer.class.getName();
                     default -> throw new IllegalArgumentException("Unsupported review platform");
                 };
-        String java = Path.of(System.getProperty("java.home"), "bin", "java").toString();
+        String javaBin = Path.of(System.getProperty("java.home"), "bin", "java").toString();
         var parameters =
-                ServerParameters.builder(java)
-                        .args(
+                ServerParameters.builder(javaBin)
+                        .args(java.util.stream.Stream.concat(
+                                java.util.stream.Stream.of(
                                 "-Dorg.slf4j.simpleLogger.defaultLogLevel=off",
                                 "-cp",
                                 System.getProperty(
@@ -53,7 +63,9 @@ public final class StdioMcpClient implements ChangeSource {
                                         System.getProperty("java.class.path")),
                                 mainClass,
                                 repository,
-                                Integer.toString(number))
+                                Integer.toString(number)),
+                                excerpts ? java.util.stream.Stream.of("--excerpt-v1") : java.util.stream.Stream.empty())
+                                .toArray(String[]::new))
                         .env(environment)
                         .build();
         var transport =
@@ -78,8 +90,10 @@ public final class StdioMcpClient implements ChangeSource {
                     client.listTools().tools().stream()
                             .map(McpSchema.Tool::name)
                             .collect(Collectors.toSet());
-            if (!names.equals(
-                    Set.of("get_change_snapshot", "get_file_at_commit", "get_change_state"))) {
+            var expected = new java.util.HashSet<>(
+                    Set.of("get_change_snapshot", "get_file_at_commit", "get_change_state"));
+            if (excerpts) expected.add("get_file_excerpt");
+            if (!names.equals(expected)) {
                 throw new IllegalStateException("Unexpected MCP catalog");
             }
         } catch (RuntimeException error) {
@@ -105,6 +119,13 @@ public final class StdioMcpClient implements ChangeSource {
     public String fileAtCommit(String sha, String path) throws Exception {
         return Json.text(
                 Json.map(call("get_file_at_commit", Map.of("sha", sha, "path", path))), "content");
+    }
+
+    @Override
+    public PinnedFileExcerpt excerptAtCommit(String sha, String path, int line, int radius)
+            throws Exception {
+        return Json.read(Json.write(call("get_file_excerpt",
+                Map.of("sha", sha, "path", path, "line", line, "radius", radius))), new TypeRef<>() {});
     }
 
     @Override

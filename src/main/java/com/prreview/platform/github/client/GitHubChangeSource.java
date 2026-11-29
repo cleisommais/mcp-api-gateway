@@ -3,6 +3,7 @@ package com.prreview.platform.github.client;
 import com.prreview.common.json.Json;
 import com.prreview.domain.model.ChangeSnapshot;
 import com.prreview.domain.model.FileChange;
+import com.prreview.domain.model.PinnedFileExcerpt;
 
 import java.io.IOException;
 import java.net.URI;
@@ -156,6 +157,101 @@ public final class GitHubChangeSource {
         for (byte value : content)
             if (value == 0) throw new IOException("Binary file context is not supported");
         return new String(content, StandardCharsets.UTF_8);
+    }
+
+    public PinnedFileExcerpt excerptAtCommit(String sha, String path, int line, int radius)
+            throws Exception {
+        if (pinned == null || !pinned.headSha().equals(sha)
+                || pinned.files().stream().noneMatch(f -> f.path().equals(path)
+                        && !"removed".equals(f.status())))
+            throw new IllegalArgumentException("Excerpt requires a pinned changed-file head");
+        if (line < 1 || radius < 0 || radius > 24)
+            throw new IllegalArgumentException("Invalid excerpt range");
+        var file = Json.map(get("repos/" + pinned.headRepository() + "/contents/"
+                + encodePath(path) + "?ref=" + sha));
+        if (!"file".equals(file.get("type")) || !"base64".equals(file.get("encoding"))
+                || !(file.get("size") instanceof Integer || file.get("size") instanceof Long)
+                || ((Number) file.get("size")).longValue() < 0
+                || !(file.get("sha") instanceof String blob) || !blob.matches("[a-f0-9]{40}")
+                || !(file.get("content") instanceof String encoded))
+            throw new IOException("Pinned blob metadata unavailable");
+        long size = ((Number) file.get("size")).longValue();
+        var clean = new StringBuilder(encoded.length());
+        for (int i = 0; i < encoded.length(); i++) {
+            char c = encoded.charAt(i);
+            if (c == '\n' || c == '\r') continue;
+            if (!(c >= 'A' && c <= 'Z') && !(c >= 'a' && c <= 'z')
+                    && !(c >= '0' && c <= '9') && c != '+' && c != '/' && c != '=')
+                throw new IOException("Invalid Base64 blob");
+            clean.append(c);
+        }
+        int length = clean.length();
+        int padding = length > 0 && clean.charAt(length - 1) == '='
+                ? (length > 1 && clean.charAt(length - 2) == '=' ? 2 : 1) : 0;
+        if (length % 4 != 0 || clean.indexOf("=") != (padding == 0 ? -1 : length - padding))
+            throw new IOException("Invalid Base64 blob");
+        if (padding != 0) {
+            String tail = clean.substring(length - 4);
+            if (!Base64.getEncoder().encodeToString(Base64.getDecoder().decode(tail)).equals(tail))
+                throw new IOException("Invalid Base64 padding");
+        }
+        var digest = java.security.MessageDigest.getInstance("SHA-1");
+        digest.update(("blob " + size + "\0").getBytes(StandardCharsets.US_ASCII));
+        class CountingInput extends java.io.FilterInputStream {
+            long count;
+            CountingInput(java.io.InputStream in) { super(in); }
+            @Override public int read() throws IOException {
+                int value = in.read();
+                if (value >= 0) count++;
+                return value;
+            }
+            @Override public int read(byte[] b, int off, int len) throws IOException {
+                int n = in.read(b, off, len);
+                if (n > 0) count += n;
+                return n;
+            }
+        }
+        var bytes = new CountingInput(Base64.getDecoder().wrap(
+                new java.io.ByteArrayInputStream(clean.toString().getBytes(StandardCharsets.US_ASCII))));
+        var result = new ArrayList<PinnedFileExcerpt.Line>();
+        var buffer = new StringBuilder();
+        int number = 1;
+        boolean lastNewline = false;
+        try (var reader = new java.io.InputStreamReader(
+                new java.security.DigestInputStream(bytes, digest),
+                StandardCharsets.UTF_8.newDecoder()
+                        .onMalformedInput(java.nio.charset.CodingErrorAction.REPORT)
+                        .onUnmappableCharacter(java.nio.charset.CodingErrorAction.REPORT))) {
+            int c;
+            while ((c = reader.read()) != -1) {
+                if (c == 0) throw new IOException("Binary blob not supported");
+                if (c == '\n') {
+                    if (Math.abs((long) line - number) <= radius) {
+                        String text = buffer.toString();
+                        result.add(new PinnedFileExcerpt.Line(number,
+                                text.endsWith("\r") ? text.substring(0, text.length() - 1) : text));
+                    }
+                    number++;
+                    buffer.setLength(0);
+                    lastNewline = true;
+                } else {
+                    if (buffer.length() >= 128_000) throw new IOException("Blob line exceeds limit");
+                    buffer.append((char) c);
+                    lastNewline = false;
+                }
+            }
+        }
+        if ((buffer.length() > 0 || lastNewline || number == 1)
+                && Math.abs((long) line - number) <= radius) {
+            String text = buffer.toString();
+            result.add(new PinnedFileExcerpt.Line(number,
+                    text.endsWith("\r") ? text.substring(0, text.length() - 1) : text));
+        }
+        if (bytes.count != size
+                || !java.util.HexFormat.of().formatHex(digest.digest()).equals(blob))
+            throw new IOException("Pinned blob integrity mismatch");
+        return new PinnedFileExcerpt(sha, path, blob, List.copyOf(result))
+                .checked(sha, path, line, radius);
     }
 
     public boolean isCurrent() throws Exception {

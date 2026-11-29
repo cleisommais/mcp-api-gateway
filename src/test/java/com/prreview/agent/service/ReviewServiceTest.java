@@ -265,7 +265,7 @@ public class ReviewServiceTest {
                             Json.map(report.get("verification")).get("status"));
                     assertEquals("review-detailed-v2+claim-classification-v1", report.get("promptVersion"));
                     assertEquals("candidate-verifier-v1", Json.map(report.get("verification")).get("promptVersion"));
-                    assertEquals("candidate-verification-v1", Json.map(report.get("verification")).get("contractVersion"));
+                    assertEquals("candidate-verification-v2", Json.map(report.get("verification")).get("contractVersion"));
                 }
                 assertEquals(false, Json.map(report.get("inference")).get("automaticFallback"));
                 if (truncated) {

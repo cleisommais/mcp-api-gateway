@@ -290,6 +290,8 @@ public final class ReviewService implements AutoCloseable {
         if (verified != null)
             verified.setSource(
                     path -> source.fileAtCommit(snapshot.headSha(), path),
+                    (path, line, radius) -> source.excerptAtCommit(snapshot.headSha(), path, line, radius)
+                            .checked(snapshot.headSha(), path, line, radius),
                     snapshot.files().stream()
                             .map(com.prreview.domain.model.FileChange::path)
                             .filter(path -> path.endsWith("openapi.json"))

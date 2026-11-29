@@ -145,6 +145,12 @@ public final class ReviewWorker {
                                 }
 
                                 @Override
+                                public com.prreview.domain.model.PinnedFileExcerpt excerptAtCommit(
+                                        String sha, String path, int line, int radius) throws Exception {
+                                    return source.excerptAtCommit(sha, path, line, radius);
+                                }
+
+                                @Override
                                 public boolean isCurrent(ChangeSnapshot snap) throws Exception {
                                     return source.isCurrent(snap);
                                 }

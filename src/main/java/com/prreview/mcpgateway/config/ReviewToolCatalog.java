@@ -28,6 +28,16 @@ public final class ReviewToolCatalog {
                     List.of("sha", "path"),
                     "additionalProperties",
                     false);
+    public static final String EXCERPT_DESCRIPTION =
+            "Read a bounded line excerpt from a fully verified pinned changed-file head blob.";
+    public static final Map<String, Object> EXCERPT =
+            Map.of("type", "object", "additionalProperties", false,
+                    "required", List.of("sha", "path", "line", "radius"),
+                    "properties", Map.of(
+                            "sha", Map.of("type", "string", "pattern", "^[a-f0-9]{40}$"),
+                            "path", Map.of("type", "string", "minLength", 1),
+                            "line", Map.of("type", "integer", "minimum", 1),
+                            "radius", Map.of("type", "integer", "minimum", 0, "maximum", 24)));
     private static final Map<String, String> DESCRIPTIONS =
             Map.of(
                     "get_change_snapshot",
@@ -38,14 +48,24 @@ public final class ReviewToolCatalog {
                             "Check whether the pinned base/head/state are still current.");
 
     public static void validate(List<McpSchema.Tool> tools) {
-        if (tools.size() != 3
-                || !tools.stream()
+        validate(tools, false);
+    }
+
+    public static void validate(List<McpSchema.Tool> tools, boolean excerpts) {
+        var names = tools.stream()
                         .map(McpSchema.Tool::name)
-                        .collect(Collectors.toSet())
-                        .equals(DESCRIPTIONS.keySet())) {
+                        .collect(Collectors.toSet());
+        var expectedNames = new java.util.HashSet<>(DESCRIPTIONS.keySet());
+        if (excerpts) expectedNames.add("get_file_excerpt");
+        if (tools.size() != expectedNames.size() || !names.equals(expectedNames)) {
             throw new SecurityException("Downstream catalog changed");
         }
         for (var tool : tools) {
+            if (tool.name().equals("get_file_excerpt")) {
+                if (!EXCERPT.equals(tool.inputSchema()) || !EXCERPT_DESCRIPTION.equals(tool.description()))
+                    throw new SecurityException("Downstream excerpt catalog changed");
+                continue;
+            }
             var expected = "get_file_at_commit".equals(tool.name()) ? FILE : EMPTY;
             boolean descriptionMatches = DESCRIPTIONS.get(tool.name()).equals(tool.description())
                     || ("get_file_at_commit".equals(tool.name())
@@ -61,6 +81,10 @@ public final class ReviewToolCatalog {
     }
 
     public static Map<String, Map<String, Object>> schemas(Set<String> platforms) {
+        return schemas(platforms, false);
+    }
+
+    public static Map<String, Map<String, Object>> schemas(Set<String> platforms, boolean excerpts) {
         var identity =
                 Map.<String, Object>of(
                         "jobId",
@@ -96,6 +120,14 @@ public final class ReviewToolCatalog {
                                 List.copyOf(properties.keySet()),
                                 "additionalProperties",
                                 false));
+            }
+            if (excerpts && platform.equals("github")) {
+                var properties = new LinkedHashMap<>(identity);
+                properties.putAll(com.prreview.common.json.Json.map(EXCERPT.get("properties")));
+                result.put("github.get_file_excerpt", Map.of(
+                        "type", "object", "properties", properties,
+                        "required", List.of("jobId", "repository", "number", "sha", "path", "line", "radius"),
+                        "additionalProperties", false));
             }
         }
         return Map.copyOf(result);

@@ -122,6 +122,61 @@ public class CandidateVerifierTest {
     }
 
     @Test
+    void lateIncompleteFlagKeepsVerifierWithinBudgetWithoutDroppingEvidence() throws Exception {
+        String evidence = "const value = FooSymbol();";
+        String source = "import { FooSymbol } from 'external-package';\n" + evidence + "\n"
+                + "// filler\n".repeat(2200);
+        String context = Json.write(Map.of("files", List.of(Map.of("path", "A.java",
+                "patch", "@@ -0,0 +1,2 @@\n+import { FooSymbol } from 'external-package';\n+" + evidence))));
+        var candidate = new java.util.LinkedHashMap<>(finding);
+        candidate.put("line", 2);
+        candidate.put("evidence", evidence);
+        candidate.put("claim", "FooSymbol fails when invoked.");
+        candidate.put("explanation", "FooSymbol causes a failure.");
+        var blind = Map.of("file", "A.java", "line", 2, "evidence", evidence,
+                "claim", "FooSymbol fails when invoked.");
+        var legacyPayload = Map.of("change", Json.object(context), "candidates", List.of(blind),
+                "pinnedHeadContext", Map.of("A.java", Map.of("complete", true, "content", source)),
+                "pinnedRelatedContext", Map.of(), "pinnedContractOperations", List.of());
+        int budget = Json.write(legacyPayload).getBytes(java.nio.charset.StandardCharsets.UTF_8).length + 5;
+
+        for (boolean tooSmall : List.of(false, true)) {
+            int limit = tooSmall ? 200 : budget;
+            var calls = new AtomicInteger();
+            String decisionJson = decision("uncertain");
+            var checker = new ReviewModel() {
+                public String name() { return "fixture"; }
+                public ModelGeneration generate(String system, String input, Map<String, Object> schema)
+                        throws Exception {
+                    calls.incrementAndGet();
+                    var payload = Json.object(input);
+                    assertTrue(input.getBytes(java.nio.charset.StandardCharsets.UTF_8).length <= limit);
+                    assertEquals(Json.object(context), payload.get("change"));
+                    assertEquals(List.of(blind), payload.get("candidates"));
+                    assertEquals(true, payload.get("relatedContextIncomplete"));
+                    var head = Json.map(Json.map(payload.get("pinnedHeadContext")).get("A.java"));
+                    assertEquals(false, head.get("complete"));
+                    assertTrue(head.get("locations").toString().contains("2: " + evidence));
+                    return new ModelGeneration(decisionJson, 1, 1, 1);
+                }
+            };
+            var verifier = new CandidateVerifier(model(primary(List.of(candidate))), checker, limit);
+            verifier.setSource(path -> source);
+            var generated = verifier.generate("review", context, ReviewEngine.SCHEMA);
+            var report = new java.util.LinkedHashMap<String, Object>();
+            report.put("status", "complete");
+            report.put("findings", Json.object(generated.content()).get("findings"));
+            report.put("coverage", List.of(Map.of("file", "A.java", "status", "analyzed")));
+            report.put("fileReviews", Map.of());
+            report.put("warnings", new java.util.ArrayList<String>());
+            verifier.annotate(report);
+            assertEquals(tooSmall ? 0 : 1, calls.get());
+            assertEquals("partial", report.get("status"));
+            assertTrue(Json.list(report.get("findings")).isEmpty());
+        }
+    }
+
+    @Test
     void mixedInvalidEvidenceCannotBypassVerificationForTheOtherCandidates() throws Exception {
         var invalid = new java.util.LinkedHashMap<>(finding);
         invalid.put("line", 99);
@@ -155,7 +210,7 @@ public class CandidateVerifierTest {
         var verification = Json.map(report.get("verification"));
         assertEquals("claim-classification-v1", verification.get("primaryClassificationVersion"));
         assertEquals("candidate-verifier-v1", verification.get("promptVersion"));
-        assertEquals("candidate-verification-v1", verification.get("contractVersion"));
+        assertEquals("candidate-verification-v2", verification.get("contractVersion"));
     }
 
     @Test

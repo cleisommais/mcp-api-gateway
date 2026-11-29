@@ -7,6 +7,31 @@ import java.util.concurrent.atomic.AtomicInteger;
 import org.junit.jupiter.api.Test;
 
 class CandidateContextTest {
+    @Test void reservesLateIncompleteMetadataBeforeSelectingOptionalContext() throws Exception {
+        String evidence = "const value = FooSymbol();";
+        String source = "import { FooSymbol } from 'external-package';\n" + evidence + "\n"
+                + "// filler\n".repeat(2200);
+        String change = Json.write(Map.of("files", List.of(Map.of(
+                "path", "a.ts", "patch", "@@ -0,0 +1,2 @@\n+import { FooSymbol } from 'external-package';\n+" + evidence))));
+        var candidate = Map.<String, Object>of("file", "a.ts", "line", 2, "evidence", evidence,
+                "explanation", "FooSymbol fails");
+        var legacyPayload = Map.of("change", Json.object(change), "candidates", List.of(candidate),
+                "pinnedHeadContext", Map.of("a.ts", Map.of("complete", true, "content", source)),
+                "pinnedRelatedContext", Map.of(), "pinnedContractOperations", List.of());
+        int budget = Json.write(legacyPayload).getBytes(java.nio.charset.StandardCharsets.UTF_8).length + 5;
+        var reader = new CandidateContext(path -> source);
+
+        String input = reader.input(change, List.of(candidate), budget);
+        var payload = Json.object(input);
+        var head = Json.map(Json.map(payload.get("pinnedHeadContext")).get("a.ts"));
+        assertTrue(input.getBytes(java.nio.charset.StandardCharsets.UTF_8).length <= budget);
+        assertEquals(Json.object(change), payload.get("change"));
+        assertEquals(List.of(candidate), payload.get("candidates"));
+        assertEquals(true, payload.get("relatedContextIncomplete"));
+        assertEquals(false, head.get("complete"));
+        assertTrue(head.get("locations").toString().contains("2: " + evidence));
+    }
+
     @Test void alwaysIncludesLocationContextForPunctuationOnlyEvidence() throws Exception {
         String file = "// filler\n".repeat(300) + "if (\n  enabled &&\n  [\n    'ready'\n  ].includes(state)\n) return true;\n";
         var reader = new CandidateContext(path -> file);
@@ -108,7 +133,10 @@ class CandidateContextTest {
     @Test void usesCompleteHeadWhenItFits() throws Exception {
         var reader = new CandidateContext(path -> "const CustomerOrigin = 'Origin';");
         String input = reader.input("{}", List.of(Map.of("file", "a.ts", "line", 1, "evidence", "const CustomerOrigin = 'Origin';", "explanation", "Reference check")), 2000);
-        var head = Json.map(Json.map(Json.object(input).get("pinnedHeadContext")).get("a.ts"));
+        var payload = Json.object(input);
+        assertFalse(payload.containsKey("relatedContextIncomplete"));
+        assertFalse(payload.containsKey("contractContextIncomplete"));
+        var head = Json.map(Json.map(payload.get("pinnedHeadContext")).get("a.ts"));
         assertEquals(true, head.get("complete"));
         assertEquals("const CustomerOrigin = 'Origin';", head.get("content"));
     }
