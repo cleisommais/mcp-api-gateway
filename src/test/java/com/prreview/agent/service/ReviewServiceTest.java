@@ -38,6 +38,7 @@ public class ReviewServiceTest {
                                 : "{\"summary\":\"OK\",\"findings\":[],\"changeDescription\":\"Updates fixture\"}";
                         yield Map.of("done", true, "done_reason", call == 2 ? "length" : "stop",
                                 "message", Map.of("content", content),
+                                "load_duration", 12_000_000,
                                 "prompt_eval_count", 12, "eval_count", call == 2 ? 8192 : 100);
                     }
                     default -> throw new AssertionError("Unexpected request");
@@ -52,6 +53,11 @@ public class ReviewServiceTest {
                     "REVIEW_MAX_MODEL_CALLS", Integer.toString(limit)), "github", "owner/repo")) {
                 var report = session.review(source(2));
                 assertEquals(limit, count.get());
+                var attempts = Json.list(Json.map(report.get("inference")).get("attempts"));
+                assertEquals(List.of("A.java"), Json.map(attempts.getFirst()).get("files"));
+                assertEquals(12L, Json.map(attempts.getFirst()).get("modelLoadMillis"));
+                assertEquals(12L, Json.map(attempts.get(1)).get("modelLoadMillis"));
+                assertEquals("IncompleteGeneration", Json.map(attempts.get(1)).get("errorType"));
                 assertEquals(limit >= 6 ? "complete" : "partial", report.get("status"));
                 assertEquals(limit == 7 ? 8792L : limit == 6 ? 8692L : 8292L,
                         Json.map(report.get("usage")).get("outputTokens"));
@@ -253,10 +259,14 @@ public class ReviewServiceTest {
                 assertEquals("partial", report.get("status"));
                 assertEquals(1, count.get());
                 if (slow) assertTrue(report.get("errors").toString().contains("TimeoutException"));
-                else
+                else {
                     assertEquals(
                             "incomplete-or-disputed",
                             Json.map(report.get("verification")).get("status"));
+                    assertEquals("review-detailed-v2+claim-classification-v1", report.get("promptVersion"));
+                    assertEquals("candidate-verifier-v1", Json.map(report.get("verification")).get("promptVersion"));
+                    assertEquals("candidate-verification-v1", Json.map(report.get("verification")).get("contractVersion"));
+                }
                 assertEquals(false, Json.map(report.get("inference")).get("automaticFallback"));
                 if (truncated) {
                     assertEquals(12L, Json.map(report.get("usage")).get("promptTokens"));

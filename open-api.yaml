@@ -435,7 +435,9 @@ components:
             headSha: {type: string, pattern: '^[a-f0-9]{40}$'}
             baseBranch: {type: string}
             model: {type: string}
-            promptVersion: {type: string}
+            promptVersion:
+              type: string
+              description: Underlying review profile version; verified mode appends +claim-classification-v1.
             engineVersion: {type: string, example: review-engine-v3}
             reviewMode: {type: string, enum: [single, verified]}
             detailStatus: {type: string, enum: [complete, partial]}
@@ -481,6 +483,9 @@ components:
               type: object
               additionalProperties: true
               properties:
+                primaryClassificationVersion: {type: string, example: claim-classification-v1}
+                promptVersion: {type: string, example: candidate-verifier-v1}
+                contractVersion: {type: string, example: candidate-verification-v1}
                 status: {type: string, enum: [candidate-checks-complete, incomplete-or-disputed]}
                 scope: {type: string}
                 batches:
@@ -497,6 +502,17 @@ components:
                       relatedContextIncomplete: {type: boolean}
                       failureDetail: {type: string}
                       status: {type: string}
+                      coordinateRepairs:
+                        type: array
+                        description: Proposed coordinate corrections; verifier approval is still required.
+                        items:
+                          type: object
+                          required: [index, file, originalLine, correctedLine]
+                          properties:
+                            index: {type: integer, minimum: 0}
+                            file: {type: string}
+                            originalLine: {type: integer, minimum: 1}
+                            correctedLine: {type: integer, minimum: 1}
             usage:
               type: object
               additionalProperties: true
@@ -507,6 +523,27 @@ components:
                 inferenceMillis: {type: integer, minimum: 0}
                 elapsedMillis: {type: integer, minimum: 0}
                 unknownUsageAttempts: {type: integer, minimum: 0}
+            inference:
+              type: object
+              additionalProperties: true
+              properties:
+                attempts:
+                  type: array
+                  items:
+                    type: object
+                    additionalProperties: true
+                    properties:
+                      files:
+                        type: array
+                        description: Files in the attempt input; batch timings are shared.
+                        items: {type: string}
+                      errorType:
+                        type: string
+                        description: Exception class for failed attempts, without the potentially sensitive message.
+                      modelLoadMillis:
+                        type: integer
+                        minimum: 0
+                        description: Ollama-reported load duration, when available; not a measurement of GPU swapping.
             cleanReviewAudit:
               type: object
               description: |

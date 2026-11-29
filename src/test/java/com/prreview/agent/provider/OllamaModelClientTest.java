@@ -30,6 +30,7 @@ public class OllamaModelClientTest {
         var model = start(captured, 200, "stop");
         var result = model.generate("policy", "data", ReviewEngine.SCHEMA);
         assertEquals("{}", result.content());
+        assertEquals(123L, result.loadMillis());
         var request = captured.get();
         assertEquals("fake", request.get("model"));
         assertEquals(false, request.get("stream"));
@@ -56,6 +57,13 @@ public class OllamaModelClientTest {
                         () -> model.generate("policy", "data", ReviewEngine.SCHEMA));
         assertEquals(12, error.promptTokens);
         assertEquals(4096, error.outputTokens);
+        assertEquals(123L, error.loadMillis);
+    }
+
+    @Test
+    void leavesUnavailableLoadTimeUnknown() throws Exception {
+        var model = start(new AtomicReference<>(), 200, "stop", false);
+        assertNull(model.generate("policy", "data", ReviewEngine.SCHEMA).loadMillis());
     }
 
     @Test
@@ -140,6 +148,12 @@ public class OllamaModelClientTest {
     private OllamaModelClient start(
             AtomicReference<Map<String, Object>> captured, int status, String reason)
             throws Exception {
+        return start(captured, status, reason, true);
+    }
+
+    private OllamaModelClient start(
+            AtomicReference<Map<String, Object>> captured, int status, String reason, boolean includeLoad)
+            throws Exception {
         server = HttpServer.create(new InetSocketAddress("127.0.0.1", 0), 0);
         server.createContext(
                 "/api/chat",
@@ -149,8 +163,7 @@ public class OllamaModelClientTest {
                                     new String(
                                             exchange.getRequestBody().readAllBytes(),
                                             StandardCharsets.UTF_8)));
-                    byte[] response =
-                            Json.write(
+                    var payload = new java.util.LinkedHashMap<>(
                                             Map.of(
                                                     "done",
                                                     true,
@@ -161,8 +174,9 @@ public class OllamaModelClientTest {
                                                     "prompt_eval_count",
                                                     12,
                                                     "eval_count",
-                                                    4096))
-                                    .getBytes(StandardCharsets.UTF_8);
+                                                    4096));
+                    if (includeLoad) payload.put("load_duration", 123_000_000);
+                    byte[] response = Json.write(payload).getBytes(StandardCharsets.UTF_8);
                     exchange.sendResponseHeaders(status, response.length);
                     try (var output = exchange.getResponseBody()) {
                         output.write(response);

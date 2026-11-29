@@ -228,6 +228,7 @@ public final class ReviewService implements AutoCloseable {
                 attempt.put("role", role);
                 attempt.put("provider", provider);
                 attempt.put("model", delegate.name());
+                attempt.put("files", filesInInput(input));
                 attempt.put(
                         "inputBytes",
                         input.getBytes(java.nio.charset.StandardCharsets.UTF_8).length);
@@ -255,19 +256,23 @@ public final class ReviewService implements AutoCloseable {
                     attempt.put("promptTokens", result.promptTokens());
                     attempt.put("outputTokens", result.outputTokens());
                     attempt.put("reportedRuntimeMillis", result.durationMillis());
+                    if (result.loadMillis() != null) attempt.put("modelLoadMillis", result.loadMillis());
                     return result;
                 } catch (java.util.concurrent.ExecutionException error) {
                     attempt.put("status", "failed");
+                    attempt.put("errorType", error.getCause().getClass().getSimpleName());
                     if (error.getCause()
                             instanceof OllamaModelClient.IncompleteGeneration incomplete) {
                         attempt.put("promptTokens", incomplete.promptTokens);
                         attempt.put("outputTokens", incomplete.outputTokens);
                         attempt.put("reportedRuntimeMillis", incomplete.durationMillis);
+                        if (incomplete.loadMillis != null) attempt.put("modelLoadMillis", incomplete.loadMillis);
                     }
                     if (error.getCause() instanceof Exception cause) throw cause;
                     throw new IOException("Model call failed");
                 } catch (Exception error) {
                     attempt.put("status", "failed-or-unknown");
+                    attempt.put("errorType", error.getClass().getSimpleName());
                     throw error;
                 } finally {
                     future.cancel(true);
@@ -340,6 +345,14 @@ public final class ReviewService implements AutoCloseable {
     }
 
     private void progress(String role, String state, String input) throws Exception {
+        var files = filesInInput(input);
+        progressSink.save(Map.of("role", role, "callState", state, "files", files,
+                "expectedFiles", expectedFiles, "attemptedModelCalls", calls,
+                "completedModelCalls", attempts.stream().filter(item -> "completed".equals(item.get("status"))).count(),
+                "maxModelCalls", maxCalls, "lastActivityAt", java.time.Instant.now().toString()));
+    }
+
+    private static List<String> filesInInput(String input) throws IOException {
         var files = new ArrayList<String>();
         var payload = Json.object(input);
         Object entries = payload.get("files");
@@ -349,10 +362,7 @@ public final class ReviewService implements AutoCloseable {
                 Object path = Json.map(value).get("path");
                 if (path instanceof String text) files.add(text);
             }
-        progressSink.save(Map.of("role", role, "callState", state, "files", files,
-                "expectedFiles", expectedFiles, "attemptedModelCalls", calls,
-                "completedModelCalls", attempts.stream().filter(item -> "completed".equals(item.get("status"))).count(),
-                "maxModelCalls", maxCalls, "lastActivityAt", java.time.Instant.now().toString()));
+        return List.copyOf(files);
     }
 
     private void summarize(Map<String, Object> report) {

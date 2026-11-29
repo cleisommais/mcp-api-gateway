@@ -113,6 +113,19 @@ class CandidateContextTest {
         assertEquals("const CustomerOrigin = 'Origin';", head.get("content"));
     }
 
+    @Test void runtimeLocationsCanReferenceExecutableCodeInTestFiles() throws Exception {
+        var reader = new CandidateContext(path -> "runHarness();");
+        var candidate = Map.of("file", "HarnessTest.java", "line", 1, "evidence", "runHarness();",
+                "explanation", "The harness fails.");
+        var payload = Json.object(reader.input("{}", List.of(candidate), 2000));
+        assertTrue(reader.verifyRuntimeEvidence(
+                List.of(Map.of("file", "HarnessTest.java", "line", 1, "column", 1, "text", "runHarness();")),
+                payload));
+        assertFalse(reader.verifyRuntimeEvidence(
+                List.of(Map.of("file", "HarnessTest.java", "line", 1, "column", 1, "text", "removedAssertion();")),
+                payload));
+    }
+
     @Test void rejectsLeakedControlTokensInPublishedProse() {
         assertTrue(ReviewEngine.controlText("Need proper JSON. <|channel|>analysis"));
         assertThrows(IllegalArgumentException.class, () -> ReviewEngine.validateRoot(Map.of(

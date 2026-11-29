@@ -17,12 +17,14 @@ import java.util.Map;
 public final class OllamaModelClient implements ReviewModel {
     public static final class IncompleteGeneration extends IOException {
         public final long durationMillis, promptTokens, outputTokens;
+        public final Long loadMillis;
 
-        IncompleteGeneration(long durationMillis, long promptTokens, long outputTokens) {
+        IncompleteGeneration(long durationMillis, long promptTokens, long outputTokens, Long loadMillis) {
             super("Incomplete model generation");
             this.durationMillis = durationMillis;
             this.promptTokens = promptTokens;
             this.outputTokens = outputTokens;
+            this.loadMillis = loadMillis;
         }
     }
 
@@ -152,13 +154,21 @@ public final class OllamaModelClient implements ReviewModel {
             throw new IncompleteGeneration(
                     number(response, "total_duration") / 1_000_000,
                     number(response, "prompt_eval_count"),
-                    number(response, "eval_count"));
+                    number(response, "eval_count"),
+                    loadMillis(response));
         }
         return new ModelGeneration(
                 Json.text(Json.map(response.get("message")), "content"),
                 number(response, "total_duration") / 1_000_000,
                 number(response, "prompt_eval_count"),
-                number(response, "eval_count"));
+                number(response, "eval_count"),
+                loadMillis(response));
+    }
+
+    private static Long loadMillis(Map<String, Object> response) {
+        Object value = response.get("load_duration");
+        return value instanceof Number duration && duration.longValue() >= 0
+                ? duration.longValue() / 1_000_000 : null;
     }
 
     private static Object canonical(Object value) {

@@ -127,6 +127,101 @@ final class CandidateContext {
         return Json.write(payload);
     }
 
+    boolean verifyOccurrences(
+            Map<String, Object> candidate, List<?> occurrences, Map<String, Object> payload)
+            throws Exception {
+        if (occurrences.size() != 2) return false;
+        var first = location(occurrences.get(0), payload);
+        var second = location(occurrences.get(1), payload);
+        if (first == null || second == null
+                || !first.path().equals(candidate.get("file"))
+                || !first.path().equals(second.path())
+                || first.line() == second.line()
+                || first.column() != 1 || second.column() != 1
+                || !first.text().equals(first.fullLine())
+                || !second.text().equals(second.fullLine())
+                || !first.text().trim().equals(second.text().trim()))
+            return false;
+        int candidateLine = ((Number) candidate.get("line")).intValue();
+        String evidence = Json.text(candidate, "evidence");
+        return (first.line() == candidateLine && first.text().equals(evidence))
+                || (second.line() == candidateLine && second.text().equals(evidence));
+    }
+
+    boolean hasUniqueExactLine(String path, int line, int originalLine, String evidence) throws Exception {
+        String[] lines = read(path).split("\n", -1);
+        if (line < 1 || line > lines.length) return false;
+        if (originalLine >= 1 && originalLine <= lines.length) {
+            String original = lines[originalLine - 1];
+            if (original.endsWith("\r")) original = original.substring(0, original.length() - 1);
+            if (!original.equals(evidence) && original.contains(evidence)) return false;
+        }
+        int matches = 0;
+        boolean atLine = false;
+        for (int i = 0; i < lines.length; i++) {
+            String actual = lines[i];
+            if (actual.endsWith("\r")) actual = actual.substring(0, actual.length() - 1);
+            if (actual.equals(evidence)) {
+                matches++;
+                if (i == line - 1) atLine = true;
+                if (matches > 1) return false;
+            }
+        }
+        return atLine && matches == 1;
+    }
+
+    boolean verifyRuntimeEvidence(List<?> evidence, Map<String, Object> payload) throws Exception {
+        if (evidence.isEmpty() || evidence.size() > 2) return false;
+        for (Object value : evidence) if (location(value, payload) == null) return false;
+        return true;
+    }
+
+    private record Location(String path, int line, int column, String text, String fullLine) {}
+
+    private Location location(Object value, Map<String, Object> payload) throws Exception {
+        if (!(value instanceof Map<?, ?>)) return null;
+        var location = Json.map(value);
+        if (!location.keySet().equals(Set.of("file", "line", "column", "text"))
+                || !(location.get("file") instanceof String path)
+                || !(location.get("text") instanceof String text) || text.isBlank()
+                || text.indexOf('\n') >= 0 || text.indexOf('\r') >= 0
+                || !(location.get("line") instanceof Integer || location.get("line") instanceof Long)
+                || !(location.get("column") instanceof Integer || location.get("column") instanceof Long))
+            return null;
+        long line = ((Number) location.get("line")).longValue();
+        long column = ((Number) location.get("column")).longValue();
+        if (line < 1 || line > Integer.MAX_VALUE || column < 1 || column > Integer.MAX_VALUE)
+            return null;
+        var heads = Json.map(payload.getOrDefault("pinnedHeadContext", Map.of()));
+        var related = Json.map(payload.getOrDefault("pinnedRelatedContext", Map.of()));
+        Object rawContext = heads.containsKey(path) ? heads.get(path) : related.get(path);
+        if (!(rawContext instanceof Map<?, ?>)) return null;
+        var visible = Json.map(rawContext);
+        String[] lines = read(path).split("\n", -1);
+        if (line > lines.length) return null;
+        String rawLine = lines[(int) line - 1];
+        String actual = rawLine.endsWith("\r") ? rawLine.substring(0, rawLine.length() - 1) : rawLine;
+        if (column - 1 > actual.length() || !actual.startsWith(text, (int) column - 1))
+            return null;
+        if (!Boolean.TRUE.equals(visible.get("complete"))
+                && !visibleLine(visible, (int) line, rawLine)) return null;
+        return new Location(path, (int) line, (int) column, text, actual);
+    }
+
+    private static boolean visibleLine(Map<String, Object> context, int line, String actual) {
+        String expected = line + ": " + actual;
+        var excerpts = new ArrayList<Object>();
+        excerpts.addAll(Json.list(context.getOrDefault("locations", List.of())));
+        excerpts.addAll(Json.list(context.getOrDefault("declarations", List.of())));
+        for (Object symbol : Json.map(context.getOrDefault("symbols", Map.of())).values())
+            excerpts.addAll(Json.list(Json.map(symbol).getOrDefault("excerpts", List.of())));
+        for (Object excerpt : excerpts) {
+            if (!(excerpt instanceof String text)) continue;
+            for (String visible : text.split("\n", -1)) if (visible.equals(expected)) return true;
+        }
+        return false;
+    }
+
     private void addImportedDeclarations(
             Map<String, Object> payload,
             Map<String, Object> related,
