@@ -280,12 +280,19 @@ public class CandidateVerifierTest {
             }
         };
         var report = run(new CandidateVerifier(model(primary(List.of(finding, invalid))), verifier, 3096));
-        assertEquals("complete", report.get("status"));
+        assertEquals("partial", report.get("status"));
         assertTrue(Json.list(report.get("findings")).isEmpty());
         var batch = Json.map(Json.list(Json.map(report.get("verification")).get("batches")).getFirst());
         assertEquals(2, Json.list(batch.get("primaryFindings")).size());
         assertEquals("invalid-primary-withheld", batch.get("status"));
         assertNotNull(batch.get("failureDetail"));
+        assertEquals("partial", Json.map(Json.list(report.get("coverage")).getFirst()).get("status"));
+        assertEquals("incomplete-or-unresolved", Json.map(report.get("verification")).get("status"));
+        var checkReport = new java.util.LinkedHashMap<>(report);
+        checkReport.put("current", true);
+        checkReport.put("enumerationComplete", true);
+        assertEquals("failure",
+                com.prreview.platform.github.service.GitHubCheckPublisher.conclusion(checkReport));
     }
 
     private String dispute(List<?> counterEvidence) throws Exception {
@@ -506,9 +513,9 @@ public class CandidateVerifierTest {
         };
         var failed = Json.object(Json.write(run(new CandidateVerifier(stubborn, model(decision("supported")), 3096))));
         assertEquals(2, calls.get());
-        assertEquals("complete", failed.get("status"));
+        assertEquals("partial", failed.get("status"));
         assertTrue(Json.list(failed.get("findings")).isEmpty());
-        assertEquals("analyzed", Json.map(Json.list(failed.get("coverage")).getFirst()).get("status"));
+        assertEquals("partial", Json.map(Json.list(failed.get("coverage")).getFirst()).get("status"));
         assertEquals("invalid-primary-withheld",
                 Json.map(Json.list(Json.map(failed.get("verification")).get("batches")).getFirst()).get("status"));
     }
@@ -554,7 +561,7 @@ public class CandidateVerifierTest {
                         new CandidateVerifier(
                                 model(primary(List.of(missingClaim))), verifier, 3096));
 
-        assertEquals("complete", report.get("status"));
+        assertEquals("partial", report.get("status"));
         assertTrue(Json.list(report.get("findings")).isEmpty());
         var batch =
                 Json.map(
@@ -852,7 +859,7 @@ public class CandidateVerifierTest {
     void missingPrimaryClassificationIsRetainedAndWithheld() throws Exception {
         String unclassified = Json.write(Map.of("summary", "Review", "findings", List.of(finding)));
         var report = run(new CandidateVerifier(model(unclassified), model(decision("supported")), 3096));
-        assertEquals("complete", report.get("status"));
+        assertEquals("partial", report.get("status"));
         assertTrue(Json.list(report.get("findings")).isEmpty());
         var batch = Json.map(Json.list(Json.map(report.get("verification")).get("batches")).getFirst());
         assertEquals("invalid-primary-withheld", batch.get("status"));
@@ -970,7 +977,7 @@ public class CandidateVerifierTest {
         report.put("fileReviews", Map.of());
         report.put("warnings", new java.util.ArrayList<String>());
         model.annotate(report);
-        assertEquals("complete", report.get("status"));
+        assertEquals("partial", report.get("status"));
         assertTrue(Json.list(report.get("findings")).isEmpty());
     }
 
@@ -1013,7 +1020,7 @@ public class CandidateVerifierTest {
                 "other();\nbroken();\nunchanged();\nbroken();",
                 "A.java", 33, "broken();", true, "supported");
         assertEquals(0, result.verifierCalls());
-        assertEquals("complete", result.report().get("status"));
+        assertEquals("partial", result.report().get("status"));
         assertTrue(Json.list(result.report().get("findings")).isEmpty());
         var batch = Json.map(Json.list(Json.map(result.report().get("verification")).get("batches")).getFirst());
         assertEquals("invalid-primary-withheld", batch.get("status"));

@@ -17,6 +17,49 @@ import java.util.concurrent.atomic.AtomicInteger;
 
 public class ReviewServiceTest {
     @Test
+    void discoveryUsesTheSharedBudgetAndCannotHideAnUnfinishedSecondPass() throws Exception {
+        var calls = new AtomicInteger();
+        var server = HttpServer.create(new InetSocketAddress("127.0.0.1", 0), 0);
+        server.createContext("/", exchange -> {
+            Object response = switch (exchange.getRequestURI().getPath()) {
+                case "/api/version" -> Map.of("version", "synthetic");
+                case "/api/show" -> Map.of("details", Map.of());
+                case "/api/tags" -> Map.of("models", List.of());
+                case "/api/chat" -> {
+                    int call = calls.incrementAndGet();
+                    yield Map.of("done", true, "done_reason", "stop",
+                            "message", Map.of("content", call == 3 ? "{\"requests\":[]}"
+                                    : "{\"summary\":\"OK\",\"findings\":[],\"changeDescription\":\"Updates fixture\"}"),
+                            "prompt_eval_count", 12, "eval_count", 10);
+                }
+                default -> throw new AssertionError("Unexpected request");
+            };
+            byte[] bytes = Json.write(response).getBytes(java.nio.charset.StandardCharsets.UTF_8);
+            exchange.sendResponseHeaders(200, bytes.length);
+            try (var stream = exchange.getResponseBody()) { stream.write(bytes); }
+        });
+        server.start();
+        try (var session = new ReviewService(Map.of(
+                "OLLAMA_BASE_URL", "http://127.0.0.1:" + server.getAddress().getPort() + "/",
+                "REVIEW_DISCOVERY_PASS", "true", "REVIEW_MAX_MODEL_CALLS", "3"),
+                "github", "owner/repo")) {
+            var report = Json.object(Json.write(session.review(source(1))));
+            assertEquals(3, calls.get());
+            assertEquals("partial", report.get("status"));
+            assertEquals("pending", Json.map(Json.list(report.get("coverage")).getFirst()).get("status"));
+            assertTrue(Json.list(report.get("findings")).isEmpty());
+            var batch = Json.map(Json.list(Json.map(report.get("discoveryPass")).get("batches")).getFirst());
+            assertEquals("incomplete", batch.get("status"));
+            assertTrue(batch.get("failureDetail").toString().contains("budget exhausted"));
+            var attempts = Json.list(Json.map(report.get("inference")).get("attempts"));
+            assertEquals(List.of("primary", "clean-audit", "discovery"),
+                    attempts.stream().map(Json::map).map(item -> item.get("role")).toList());
+        } finally {
+            server.stop(0);
+        }
+    }
+
+    @Test
     void truncatedAuditAdaptsLaterFilesWithinSharedCallBudget() throws Exception {
         for (int limit : List.of(2, 6, 7)) {
             var count = new AtomicInteger();

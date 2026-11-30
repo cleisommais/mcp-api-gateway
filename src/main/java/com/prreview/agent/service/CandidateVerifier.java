@@ -195,8 +195,7 @@ sentence. Omit any finding you cannot anchor to an added line; an empty findings
                 "previousFailureDetail", String.valueOf(record.get("failureDetail")),
                 "previousPrimaryFindings", record.getOrDefault("primaryFindings", List.of())));
         if (String.valueOf(retried.get("status")).startsWith("invalid-primary")) {
-            // Candidates that cannot be anchored to the diff are dropped, as hosted reviewers do.
-            incomplete = incompleteBefore;
+            // Until retries are candidate-scoped, discarding a batch also loses its valid candidates.
             retried.put("status", "invalid-primary-withheld");
         }
         return new ModelGeneration(second.content(),
@@ -730,7 +729,7 @@ Explain concrete evidence. Do not invent requirements or add findings. Return on
     }
 
     static final Set<String> TERMINAL_BATCHES =
-            Set.of("supported", "resolved", "invalid-primary-withheld", "no-candidates; verifier not called");
+            Set.of("supported", "resolved", "no-candidates; verifier not called");
 
     void annotate(Map<String, Object> report) throws Exception {
         if (report.get("promptVersion") instanceof String version

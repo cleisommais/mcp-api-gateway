@@ -53,6 +53,7 @@ public final class ReviewReplay {
                 "verifierModel", env.getOrDefault("VERIFIER_MODEL", "qwen3:14b"),
                 "frozenPrimary", frozen != null,
                 "investigation", env.getOrDefault("REVIEW_INVESTIGATION", "true"),
+                "discoveryPass", env.getOrDefault("REVIEW_DISCOVERY_PASS", "false"),
                 "publicationGate", env.getOrDefault("REVIEW_PUBLICATION_GATE", "agreement")));
         Files.createDirectories(Path.of(args[1]).toAbsolutePath().getParent());
         Files.writeString(Path.of(args[1]), Json.write(report));

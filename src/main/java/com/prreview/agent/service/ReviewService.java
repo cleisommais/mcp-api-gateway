@@ -41,6 +41,7 @@ public final class ReviewService implements AutoCloseable {
     private CandidateVerifier verified;
     private ReviewModel investigator;
     private final CleanReviewAuditor cleanAuditor;
+    private final DiscoveryReviewer discoveryReviewer;
     private final List<Map<String, Object>> jsonRetries = new ArrayList<>();
     private final ConcurrencyGate inferenceGate;
 
@@ -108,6 +109,15 @@ public final class ReviewService implements AutoCloseable {
                                 && !value("CLEAN_AUDIT_THINK", "medium").equals("low")
                                 ? create(false, true, true) : null);
         primary = cleanAuditor;
+        String discovery = value("REVIEW_DISCOVERY_PASS", "false");
+        if (!List.of("true", "false").contains(discovery))
+            throw new IllegalArgumentException("REVIEW_DISCOVERY_PASS must be true or false");
+        if (discovery.equals("true")) {
+            if (frozenPrimary != null || !"github".equals(platform))
+                throw new IllegalArgumentException("Discovery requires a live primary and a pinned GitHub source");
+            discoveryReviewer = new DiscoveryReviewer(primary, create(false, false, false, false, true));
+            primary = discoveryReviewer;
+        } else discoveryReviewer = null;
         if (mode.equals("verified")) {
             int verifierOutput = integer("VERIFIER_OUTPUT_TOKENS", 1536, 128, 4096);
             verified =
@@ -155,8 +165,13 @@ public final class ReviewService implements AutoCloseable {
     }
 
     private ReviewModel create(boolean verifier, boolean audit, boolean retry, boolean overview) throws Exception {
+        return create(verifier, audit, retry, overview, false);
+    }
+
+    private ReviewModel create(boolean verifier, boolean audit, boolean retry, boolean overview, boolean discovery)
+            throws Exception {
         String provider = value(verifier ? "VERIFIER_PROVIDER" : "MODEL_PROVIDER", "ollama");
-        String role = overview ? "overview" : verifier ? "verifier" : retry ? "clean-audit-retry" : audit ? "clean-audit" : "primary";
+        String role = discovery ? "discovery" : overview ? "overview" : verifier ? "verifier" : retry ? "clean-audit-retry" : audit ? "clean-audit" : "primary";
         int seconds = integer("REVIEW_TIMEOUT_SECONDS", 180, 1, 600);
         int roleOutput = verifier ? integer("VERIFIER_OUTPUT_TOKENS", 1536, 128, 4096) : output;
         int roleContext = context;
@@ -349,6 +364,21 @@ public final class ReviewService implements AutoCloseable {
         long started = System.nanoTime();
         var snapshot = source.snapshot();
         expectedFiles = snapshot.expectedFiles();
+        if (discoveryReviewer != null) {
+            var discoveryContext = new CandidateContext(
+                    path -> source.fileAtCommit(snapshot.headSha(), path),
+                    (path, line, radius) -> source.excerptAtCommit(snapshot.headSha(), path, line, radius)
+                            .checked(snapshot.headSha(), path, line, radius),
+                    snapshot.files().stream().map(com.prreview.domain.model.FileChange::path)
+                            .filter(path -> path.endsWith("openapi.json")).limit(3).toList(),
+                    snapshot.files().stream().filter(file -> !"removed".equals(file.status()))
+                            .map(com.prreview.domain.model.FileChange::path).toList());
+            discoveryContext.setLineFinder((path, literals) -> source.findLinesAtCommit(snapshot.headSha(), path, literals)
+                    .checked(snapshot.headSha(), path, literals));
+            discoveryContext.setTreeSearcher(literals -> source.searchTreeAtCommit(snapshot.headSha(), literals)
+                    .checked(snapshot.headSha(), literals));
+            discoveryReviewer.setSource(discoveryContext);
+        }
         if (verified != null)
             verified.setSource(
                     path -> source.fileAtCommit(snapshot.headSha(), path),
@@ -386,6 +416,7 @@ public final class ReviewService implements AutoCloseable {
                         .review(source, model);
         if (verified != null) verified.annotate(report);
         cleanAuditor.annotate(report);
+        if (discoveryReviewer != null) discoveryReviewer.annotate(report);
         if (overviewModel != null) summarize(report);
         report.put("reviewMode", mode);
         report.put("jsonRetries", List.copyOf(jsonRetries));
