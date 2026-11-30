@@ -270,29 +270,122 @@ public class CandidateVerifierTest {
     }
 
     @Test
-    void mixedInvalidEvidenceCannotBypassVerificationForTheOtherCandidates() throws Exception {
+    void mixedBatchVerifiesTheValidCandidateAndRetriesOnlyTheInvalidOne() throws Exception {
         var invalid = new java.util.LinkedHashMap<>(finding);
         invalid.put("line", 99);
-        var verifier = new ReviewModel() {
-            public String name() { return "must-not-run"; }
-            public ModelGeneration generate(String system, String input, Map<String, Object> schema) {
-                fail("Invalid primary evidence must not reach the verifier"); return null;
+        invalid.put("evidence", "not in the patch();");
+        var systems = new java.util.ArrayList<String>();
+        var primaryModel = new ReviewModel() {
+            public String name() { return "mixed"; }
+            public ModelGeneration generate(String system, String input, Map<String, Object> schema) throws Exception {
+                systems.add(system);
+                return new ModelGeneration(primary(List.of(finding, invalid)), 1, 10, 5);
             }
         };
-        var report = run(new CandidateVerifier(model(primary(List.of(finding, invalid))), verifier, 3096));
+        var verifier = new ReviewModel() {
+            public String name() { return "checker"; }
+            public ModelGeneration generate(String system, String input, Map<String, Object> schema) throws Exception {
+                assertEquals(1, Json.list(Json.object(input).get("candidates")).size());
+                return new ModelGeneration(decision("supported"), 1, 10, 5);
+            }
+        };
+        var report = run(new CandidateVerifier(primaryModel, verifier, 3096));
+        assertEquals(2, systems.size());
+        assertTrue(systems.get(1).contains("not in the patch();"));
+        assertFalse(systems.get(1).contains("\"evidence\":\"broken();\""));
+        assertEquals(1, Json.list(report.get("findings")).size());
         assertEquals("partial", report.get("status"));
-        assertTrue(Json.list(report.get("findings")).isEmpty());
         var batch = Json.map(Json.list(Json.map(report.get("verification")).get("batches")).getFirst());
-        assertEquals(2, Json.list(batch.get("primaryFindings")).size());
-        assertEquals("invalid-primary-withheld", batch.get("status"));
-        assertNotNull(batch.get("failureDetail"));
-        assertEquals("partial", Json.map(Json.list(report.get("coverage")).getFirst()).get("status"));
-        assertEquals("incomplete-or-unresolved", Json.map(report.get("verification")).get("status"));
+        assertEquals("supported", batch.get("status"));
+        assertEquals(1, Json.list(batch.get("unrecoveredCandidates")).size());
+        var coverage = Json.map(Json.list(Json.object(Json.write(report)).get("coverage")).getFirst());
+        assertEquals("partial", coverage.get("status"));
+        assertTrue(coverage.get("reason").toString().contains("remained invalid after one structured retry"));
         var checkReport = new java.util.LinkedHashMap<>(report);
         checkReport.put("current", true);
         checkReport.put("enumerationComplete", true);
         assertEquals("failure",
                 com.prreview.platform.github.service.GitHubCheckPublisher.conclusion(checkReport));
+    }
+
+    private Map<String, Object> decisionAt(int index, String verdict) {
+        return Map.of("index", index, "verdict", verdict, "reason", "Checked against pinned code",
+                "claimType", "other", "claimNature", "other", "occurrences", List.of(),
+                "runtimeEvidence", List.of(), "counterEvidence", List.of(),
+                "causalExplanation", Map.of("trigger", "", "executionPath", "", "effect", ""));
+    }
+
+    @Test
+    void omittedVerifierDecisionIsRetriedForThatIndexOnlyAndNeverErasesValidOnes() throws Exception {
+        var second = new java.util.LinkedHashMap<>(finding);
+        second.put("claim", "Calling the changed method twice leaks the connection.");
+        for (boolean recovers : List.of(true, false)) {
+            var systems = new java.util.ArrayList<String>();
+            var verifier = new ReviewModel() {
+                public String name() { return "partial-checker"; }
+                public ModelGeneration generate(String system, String input, Map<String, Object> schema) throws Exception {
+                    systems.add(system);
+                    var decisions = systems.size() == 1 ? List.of(decisionAt(0, "supported"))
+                            : recovers ? List.of(decisionAt(1, "supported"), decisionAt(0, "disputed"))
+                            : List.<Object>of();
+                    return new ModelGeneration(Json.write(Map.of("decisions", decisions)), 1, 10, 5);
+                }
+            };
+            var report = run(new CandidateVerifier(model(primary(List.of(finding, second))), verifier, 3096));
+            assertEquals(2, systems.size());
+            assertTrue(systems.get(1).contains("MISSING OR INVALID FOR THESE CANDIDATE INDEXES: {\"1\""));
+            var batch = Json.map(Json.list(Json.map(report.get("verification")).get("batches")).getFirst());
+            // The retry may not overturn index 0, which already had a valid decision.
+            assertEquals(recovers ? 2 : 1, Json.map(report.get("candidateOutcomes")).get("published"));
+            assertEquals(recovers ? "complete" : "partial", report.get("status"));
+            assertEquals(recovers ? "supported" : "partially-verified", batch.get("status"));
+            if (!recovers) {
+                assertEquals(1, Json.list(batch.get("incompleteCandidates")).size());
+                var coverage = Json.map(Json.list(Json.object(Json.write(report)).get("coverage")).getFirst());
+                assertTrue(coverage.get("reason").toString().contains("Verifier decisions missing or invalid"));
+                assertEquals(1, Json.map(report.get("candidateOutcomes")).get("notVerified"));
+            }
+        }
+    }
+
+    @Test
+    void discoveryLookupsAreReexecutedForTheVerifierWithoutAnInvestigator() throws Exception {
+        String input = Json.write(Map.of("files", List.of(Map.of("path", "A.java", "patch", PATCH))));
+        var discovery = new DiscoveryReviewer(model(primary(List.of(finding))), new ReviewModel() {
+            int calls;
+            public String name() { return "discovery"; }
+            public ModelGeneration generate(String system, String text, Map<String, Object> schema) throws Exception {
+                return calls++ == 0
+                        ? new ModelGeneration(Json.write(Map.of("requests", List.of(Map.of("kind", "search",
+                                "literal", "release", "question", "What do callers require?")))), 1, 2, 3)
+                        : new ModelGeneration(primary(List.of()), 1, 2, 3);
+            }
+        });
+        CandidateContext.TreeSearcher searcher = literals -> com.prreview.domain.model.PinnedTreeMatches.search(
+                "b".repeat(40), literals,
+                new java.util.TreeMap<>(Map.of("test/Caller.java", List.of("caller expects release();"))), true);
+        var discoveryContext = new CandidateContext(path -> "broken();");
+        discoveryContext.setTreeSearcher(searcher);
+        discovery.setSource(discoveryContext);
+        var seen = new java.util.ArrayList<String>();
+        var verifier = new ReviewModel() {
+            public String name() { return "checker"; }
+            public ModelGeneration generate(String system, String text, Map<String, Object> schema) throws Exception {
+                seen.add(text);
+                return new ModelGeneration(decision("uncertain"), 1, 10, 5);
+            }
+        };
+        var model = new CandidateVerifier(discovery, verifier, 3096);
+        model.setSource(path -> "broken();");
+        model.setHandoffSearcher(searcher);
+        model.generate("review", input, ReviewEngine.SCHEMA);
+        assertEquals(1, seen.size());
+        assertTrue(seen.getFirst().contains("caller expects release();"));
+        var batch = Json.map(Json.list(Json.map(reportFor(model, new ModelGeneration(primary(List.of()), 1, 1, 1))
+                .get("verification")).get("batches")).getFirst());
+        // The explicit request plus the candidate seed included by discovery.
+        assertEquals(2, batch.get("discoveryHandoff"));
+        assertTrue(batch.get("investigation").toString().contains("origin=discovery"));
     }
 
     private String dispute(List<?> counterEvidence) throws Exception {
@@ -500,7 +593,7 @@ public class CandidateVerifierTest {
         assertEquals("complete", report.get("status"));
         var batches = Json.list(Json.map(report.get("verification")).get("batches"));
         assertEquals(1, batches.size());
-        assertEquals("invalid-primary-evidence; verifier not called",
+        assertEquals("invalid-primary-evidence",
                 Json.map(Json.map(batches.getFirst()).get("retry")).get("previousStatus"));
 
         calls.set(0);

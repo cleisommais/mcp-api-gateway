@@ -40,6 +40,8 @@ Return the original review schema, including the claim classifications requested
     private final ReviewModel primary, discovery;
     private final List<Map<String, Object>> batches = new ArrayList<>();
     private CandidateContext contextReader;
+    private List<Map<String, Object>> lastHandoff = List.of();
+    private boolean incomplete;
 
     DiscoveryReviewer(ReviewModel primary, ReviewModel discovery) {
         this.primary = primary;
@@ -54,15 +56,20 @@ Return the original review schema, including the claim classifications requested
 
     @Override public ModelGeneration generate(String system, String context, Map<String, Object> schema)
             throws Exception {
+        if (contextReader == null) throw new IllegalStateException("Pinned discovery context is unavailable");
         var first = primary.generate(system, context, schema);
         var output = Json.object(first.content());
         ReviewEngine.validateRoot(output);
         var record = new LinkedHashMap<String, Object>();
         record.put("primaryFindings", output.get("findings"));
         record.put("status", "incomplete");
+        var paths = new ArrayList<String>();
+        for (Object value : Json.list(Json.object(context).getOrDefault("files", List.of())))
+            if (Json.map(value).get("path") instanceof String path) paths.add(path);
+        record.put("files", paths);
         batches.add(record);
+        lastHandoff = List.of();
         try {
-            if (contextReader == null) throw new IllegalStateException("Pinned discovery context is unavailable");
             var anchors = anchors(context);
             if (anchors.isEmpty()) {
                 record.put("status", "skipped-no-added-lines");
@@ -87,6 +94,7 @@ Return the original review schema, including the claim classifications requested
             if (input.getBytes(StandardCharsets.UTF_8).length > INPUT_BYTES || !fits.test(input))
                 throw new CandidateContext.ContextBudgetExceeded();
             record.put("investigation", contextReader.investigationLog());
+            lastHandoff = handoff(contextReader.investigationLog());
             var second = discovery.generate(system + REVIEW, input, schema);
             var added = Json.object(second.content());
             ReviewEngine.validateRoot(added);
@@ -102,11 +110,38 @@ Return the original review schema, including the claim classifications requested
                     first.durationMillis() + planned.durationMillis() + second.durationMillis(),
                     first.promptTokens() + planned.promptTokens() + second.promptTokens(),
                     first.outputTokens() + planned.outputTokens() + second.outputTokens());
+        } catch (InterruptedException interrupted) {
+            record.put("failure", interrupted.getClass().getSimpleName());
+            throw interrupted;
         } catch (Exception failure) {
+            // The additional pass is optional work: its failure keeps the initial findings for verification
+            // and makes the batch's files partial, never a clean result.
+            record.put("status", "failed-initial-findings-preserved");
             record.put("failure", failure.getClass().getSimpleName());
             record.put("failureDetail", String.valueOf(failure.getMessage()));
-            throw failure;
+            incomplete = true;
+            return first;
         }
+    }
+
+    /** Lookups included during the latest discovery pass, for re-execution in the verifier's pinned context. */
+    List<Map<String, Object>> handoff() { return lastHandoff; }
+
+    /** The review before discovery; structured candidate retries go here instead of rerunning discovery. */
+    ReviewModel initial() { return primary; }
+
+    private static List<Map<String, Object>> handoff(List<Object> log) {
+        var requests = new ArrayList<Map<String, Object>>();
+        for (Object value : log) {
+            var entry = Json.map(value);
+            if (!"included".equals(entry.get("status")) || !(entry.get("request") instanceof Map<?, ?> raw)) continue;
+            var request = new LinkedHashMap<String, Object>();
+            for (String key : List.of("kind", "literal", "file", "line", "question"))
+                if (raw.get(key) != null) request.put(key, raw.get(key));
+            request.put("origin", "discovery");
+            requests.add(request);
+        }
+        return List.copyOf(requests);
     }
 
     private static List<Object> anchors(String context) throws Exception {
@@ -126,8 +161,35 @@ Return the original review schema, including the claim classifications requested
         return anchors;
     }
 
-    void annotate(Map<String, Object> report) {
+    void annotate(Map<String, Object> report) throws Exception {
         report.put("discoveryPass", Map.of("version", VERSION, "batches", List.copyOf(batches),
                 "scope", "Additional discovery before candidate verification; not a guarantee of recall"));
+        if (!incomplete) return;
+        if ("complete".equals(report.get("status"))) report.put("status", "partial");
+        var reasons = new LinkedHashMap<String, String>();
+        for (var batch : batches) {
+            if (!"failed-initial-findings-preserved".equals(batch.get("status"))) continue;
+            String reason = "Additional discovery failed (" + batch.get("failure") + "): " + batch.get("failureDetail");
+            for (Object path : Json.list(batch.get("files"))) reasons.putIfAbsent(String.valueOf(path), reason);
+        }
+        if (report.containsKey("coverage")) {
+            var normalized = Json.object(Json.write(report));
+            var coverage = Json.list(normalized.get("coverage"));
+            var fileReviews = Json.map(normalized.getOrDefault("fileReviews", Map.of()));
+            for (Object value : coverage) {
+                var item = Json.map(value);
+                if (!reasons.containsKey(item.get("file")) || !"analyzed".equals(item.get("status"))) continue;
+                item.put("status", "partial");
+                item.put("reason", reasons.get(item.get("file")));
+                if (fileReviews.get(item.get("file")) instanceof Map<?, ?> review) Json.map(review).put("coverage", item);
+            }
+            report.put("coverage", coverage);
+            report.put("fileReviews", fileReviews);
+        }
+        if (report.get("warnings") instanceof List<?>) {
+            @SuppressWarnings("unchecked")
+            var warnings = (List<String>) report.get("warnings");
+            warnings.add("Additional discovery failed for some files; initial findings were verified and coverage is partial");
+        }
     }
 }

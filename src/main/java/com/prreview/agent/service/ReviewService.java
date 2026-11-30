@@ -113,8 +113,9 @@ public final class ReviewService implements AutoCloseable {
         if (!List.of("true", "false").contains(discovery))
             throw new IllegalArgumentException("REVIEW_DISCOVERY_PASS must be true or false");
         if (discovery.equals("true")) {
-            if (frozenPrimary != null || !"github".equals(platform))
-                throw new IllegalArgumentException("Discovery requires a live primary and a pinned GitHub source");
+            // A frozen primary replays the recorded first pass, so only the additional investigation varies.
+            if (!"github".equals(platform))
+                throw new IllegalArgumentException("Discovery requires a pinned GitHub source");
             discoveryReviewer = new DiscoveryReviewer(primary, create(false, false, false, false, true));
             primary = discoveryReviewer;
         } else discoveryReviewer = null;
@@ -401,6 +402,9 @@ public final class ReviewService implements AutoCloseable {
                     .checked(snapshot.headSha(), path, literals));
             if (investigator != null)
                 verified.setInvestigation(investigator, literals -> source.searchTreeAtCommit(
+                        snapshot.headSha(), literals).checked(snapshot.headSha(), literals));
+            else if (discoveryReviewer != null)
+                verified.setHandoffSearcher(literals -> source.searchTreeAtCommit(
                         snapshot.headSha(), literals).checked(snapshot.headSha(), literals));
         }
         if (!platform.equals(snapshot.platform()) || !repository.equals(snapshot.repository()))

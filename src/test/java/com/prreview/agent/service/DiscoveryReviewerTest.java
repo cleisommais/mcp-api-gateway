@@ -92,17 +92,28 @@ class DiscoveryReviewerTest {
                 () -> unavailable.generate("review", INPUT, ReviewEngine.SCHEMA));
     }
 
-    @Test void failedOrOversizedDiscoveryDoesNotReturnACleanPrimaryResult() throws Exception {
-        var reviewer = new DiscoveryReviewer(model((system, input) -> output(List.of())),
+    @Test void failedOrOversizedDiscoveryKeepsInitialFindingsAndMakesCoveragePartial() throws Exception {
+        var first = finding(1, "broken();");
+        var reviewer = new DiscoveryReviewer(model((system, input) -> output(List.of(first))),
                 model((system, input) -> { throw new java.io.IOException("model timeout"); }));
         reviewer.setSource(context());
-        assertThrows(java.io.IOException.class, () -> reviewer.generate("review", INPUT, ReviewEngine.SCHEMA));
-        var report = new java.util.LinkedHashMap<String, Object>();
-        reviewer.annotate(report);
-        assertTrue(report.get("discoveryPass").toString().contains("model timeout"));
-        String huge = Json.write(Map.of("files", List.of(Map.of("path", "A.java",
+        var generated = reviewer.generate("review", INPUT, ReviewEngine.SCHEMA);
+        assertEquals(List.of(first), Json.list(Json.object(generated.content()).get("findings")));
+        String huge = Json.write(Map.of("files", List.of(Map.of("path", "B.java",
                 "patch", "@@ -0,0 +1 @@\n+" + "x".repeat(30_000)))));
-        assertThrows(CandidateContext.ContextBudgetExceeded.class,
-                () -> reviewer.generate("review", huge, ReviewEngine.SCHEMA));
+        assertTrue(Json.list(Json.object(reviewer.generate("review", huge, ReviewEngine.SCHEMA).content())
+                .get("findings")).contains(first));
+        var report = new java.util.LinkedHashMap<String, Object>();
+        report.put("status", "complete");
+        report.put("coverage", List.of(Map.of("file", "A.java", "status", "analyzed"),
+                Map.of("file", "B.java", "status", "analyzed"), Map.of("file", "C.java", "status", "analyzed")));
+        report.put("warnings", new java.util.ArrayList<String>());
+        reviewer.annotate(report);
+        assertEquals("partial", report.get("status"));
+        var coverage = Json.list(report.get("coverage")).stream().map(Json::map).toList();
+        assertTrue(coverage.get(0).get("reason").toString().contains("model timeout"));
+        assertTrue(coverage.get(1).get("reason").toString().contains("ContextBudgetExceeded"));
+        assertEquals("analyzed", coverage.get(2).get("status"));
+        assertTrue(report.get("discoveryPass").toString().contains("failed-initial-findings-preserved"));
     }
 }

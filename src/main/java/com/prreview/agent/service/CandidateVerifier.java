@@ -154,6 +154,11 @@ context. Return an empty requests array when nothing more is needed.
         if (contextReader != null) contextReader.setLineFinder(finder);
     }
 
+    /** Lets discovery lookups be re-executed against the pinned head when the verifier has no investigator. */
+    void setHandoffSearcher(CandidateContext.TreeSearcher searcher) {
+        if (contextReader != null) contextReader.setTreeSearcher(searcher);
+    }
+
     public CandidateVerifier(ReviewModel primary, ReviewModel verifier, int inputBytes) {
         this.primary = primary;
         this.verifier = verifier;
@@ -165,184 +170,7 @@ context. Return an empty requests array when nothing more is needed.
         return primary.name();
     }
 
-    @Override
-    public ModelGeneration generate(String system, String context, Map<String, Object> schema)
-            throws Exception {
-        boolean incompleteBefore = incomplete;
-        var first = attempt(system, context, schema);
-        var record = batches.getLast();
-        String status = String.valueOf(record.get("status"));
-        if (!status.startsWith("invalid-primary")) return first;
-        // Exactly one structured retry; a second invalid response leaves the batch partial.
-        incomplete = incompleteBefore;
-        var rejected = new ArrayList<Object>();
-        for (Object value : Json.list(record.getOrDefault("primaryFindings", List.of()))) {
-            var finding = Json.map(value);
-            rejected.add(Map.of("file", String.valueOf(finding.get("file")), "line", String.valueOf(finding.get("line")),
-                    "evidence", String.valueOf(finding.get("evidence"))));
-        }
-        String note = "\nYOUR PREVIOUS RESPONSE FOR THIS SAME INPUT WAS REJECTED: "
-                + record.get("failureDetail") + ". Rejected locations: " + Json.write(rejected) + """
-
-Retry once. Every finding must use a line number that is a key of that file's addedLines mapping and
-evidence must equal that mapping's exact text for the line. A claim must be one concise objective
-sentence. Omit any finding you cannot anchor to an added line; an empty findings array is valid.
-""";
-        batches.removeLast();
-        var second = attempt(system + note, context, schema);
-        var retried = batches.getLast();
-        retried.put("retry", Map.of("previousStatus", status,
-                "previousFailureDetail", String.valueOf(record.get("failureDetail")),
-                "previousPrimaryFindings", record.getOrDefault("primaryFindings", List.of())));
-        if (String.valueOf(retried.get("status")).startsWith("invalid-primary")) {
-            // Until retries are candidate-scoped, discarding a batch also loses its valid candidates.
-            retried.put("status", "invalid-primary-withheld");
-        }
-        return new ModelGeneration(second.content(),
-                first.durationMillis() + second.durationMillis(),
-                first.promptTokens() + second.promptTokens(),
-                first.outputTokens() + second.outputTokens());
-    }
-
-    private ModelGeneration attempt(String system, String context, Map<String, Object> schema)
-            throws Exception {
-        ModelGeneration generated;
-        try {
-            generated = primary.generate(system + """
-
-For each finding classify claimType as multiple_occurrences whenever the defect depends on
-two or more occurrences (including duplicate definitions, keys, calls or behavior), other otherwise,
-or uncertain if unclear. Independently classify claimNature as runtime for an alleged runtime failure,
-test_assertion_change for a removed or weakened test assertion without a demonstrated runtime defect,
-other for other claims, or uncertain if unclear. Both classifications are required.
-""", context, primarySchema(schema));
-        } catch (Exception failure) {
-            incomplete = true;
-            throw failure;
-        }
-        Map<String, Object> output;
-        try {
-            output = Json.object(generated.content());
-            ReviewEngine.validateRoot(output);
-        } catch (Exception invalid) {
-            incomplete = true;
-            throw invalid;
-        }
-        var classifiedCandidates = Json.list(output.get("findings"));
-        var candidates = new ArrayList<Object>();
-        var claimTypes = new ArrayList<String>();
-        var claimNatures = new ArrayList<String>();
-        var selected = new LinkedHashMap<String, Map<Integer, String>>();
-        for (Object value : Json.list(Json.object(context).get("files"))) {
-            var file = Json.map(value);
-            selected.put(
-                    Json.text(file, "path"), ReviewEngine.addedLines(Json.text(file, "patch")));
-        }
-        var record = new LinkedHashMap<String, Object>();
-        record.put("primaryFindings", classifiedCandidates);
-        record.put("files", List.copyOf(selected.keySet()));
-        record.put("verifier", verifier.name());
-        batches.add(record);
-        var repairs = new ArrayList<Map<String, Object>>();
-        record.put("coordinateRepairs", repairs);
-        ModelGeneration checked = null;
-        try {
-            for (Object value : classifiedCandidates) {
-                var candidate = new LinkedHashMap<>(Json.map(value));
-                Object type = candidate.remove("claimType");
-                Object nature = candidate.remove("claimNature");
-                claimTypes.add(type instanceof String ? (String) type : "");
-                claimNatures.add(nature instanceof String ? (String) nature : "");
-                candidates.add(candidate);
-            }
-            for (int i = 0; i < candidates.size(); i++) {
-                var candidate = Json.map(candidates.get(i));
-                try {
-                    ReviewEngine.validateFinding(candidate, selected);
-                } catch (IllegalArgumentException invalid) {
-                    var repair = contextReader == null ? null
-                            : repairCoordinate(candidate, selected, i, contextReader.canProveLine());
-                    if (repair == null) throw invalid;
-                    ReviewEngine.validateFinding(candidate, selected);
-                    repairs.add(repair);
-                }
-            }
-        } catch (RuntimeException invalid) {
-            incomplete = true;
-            record.put("status", "invalid-primary-evidence; verifier not called");
-            record.put("failureDetail", invalid.getMessage());
-            // A mixed batch must not publish its other candidates without verification.
-            var withheld = new LinkedHashMap<>(output);
-            withheld.put("findings", List.of());
-            withheld.put("summary", "Primary evidence validation failed; candidates withheld pending further analysis.");
-            if (withheld.containsKey("changeDescription"))
-                withheld.put("changeDescription", "Changes reviewed; primary candidate evidence requires further analysis.");
-            return new ModelGeneration(Json.write(withheld), generated.durationMillis(),
-                    generated.promptTokens(), generated.outputTokens());
-        }
-        try {
-            for (int i = 0; i < candidates.size(); i++) {
-                Object candidate = candidates.get(i);
-                if (!CLAIM_TYPES.contains(claimTypes.get(i))
-                        || !CLAIM_NATURES.contains(claimNatures.get(i)))
-                    throw new IllegalArgumentException("Primary finding lacks a valid claim classification");
-                Object claim = Json.map(candidate).get("claim");
-                if (!(claim instanceof String text)
-                        || text.isBlank()
-                        || ReviewEngine.controlText(text)
-                        || text.length() > 500)
-                    throw new IllegalArgumentException(
-                            "Primary finding lacks a valid objective defect claim");
-            }
-        } catch (RuntimeException invalid) {
-            incomplete = true;
-            record.put("status", "invalid-primary-claim; verifier not called");
-            record.put("failureDetail", invalid.getMessage());
-            var withheld = new LinkedHashMap<>(output);
-            withheld.put("findings", List.of());
-            withheld.put("summary", "Primary defect claim is invalid; candidates withheld pending further analysis.");
-            if (withheld.containsKey("changeDescription"))
-                withheld.put("changeDescription", "Changes reviewed; primary defect claim requires further analysis.");
-            return new ModelGeneration(Json.write(withheld), generated.durationMillis(),
-                    generated.promptTokens(), generated.outputTokens());
-        }
-        if (candidates.isEmpty()) {
-            record.put("status", "no-candidates; verifier not called");
-            return generated;
-        }
-        var blindCandidates = candidates.stream()
-                .map(CandidateVerifier::blindCandidate)
-                .toList();
-        try {
-            for (var repair : repairs) {
-                var candidate = Json.map(candidates.get((Integer) repair.get("index")));
-                boolean unique;
-                try {
-                    unique = contextReader.hasUniqueExactLine(
-                            Json.text(candidate, "file"), ((Number) candidate.get("line")).intValue(),
-                            ((Number) repair.get("originalLine")).intValue(),
-                            selected.get(Json.text(candidate, "file"))
-                                    .get(((Number) candidate.get("line")).intValue()),
-                            Json.text(candidate, "evidence"));
-                } catch (Exception unavailable) {
-                    record.put("failureDetail", "Pinned head unavailable for repaired coordinate");
-                    throw unavailable;
-                }
-                if (!unique) {
-                    // An ambiguous quotation is a primary evidence error: retry once, then drop.
-                    incomplete = true;
-                    record.put("status", "invalid-primary-evidence; repaired coordinate not unique");
-                    record.put("failureDetail", "Repaired evidence is absent, mismatched, or nonunique in pinned head");
-                    var withheld = new LinkedHashMap<>(output);
-                    withheld.put("findings", List.of());
-                    withheld.put("summary", "Primary evidence validation failed; candidates withheld pending further analysis.");
-                    if (withheld.containsKey("changeDescription"))
-                        withheld.put("changeDescription", "Changes reviewed; primary candidate evidence requires further analysis.");
-                    return new ModelGeneration(Json.write(withheld), generated.durationMillis(),
-                            generated.promptTokens(), generated.outputTokens());
-                }
-            }
-            String verifierSystem = """
+    static final String VERIFIER_SYSTEM = """
 Independently inspect the SAME pinned change at each candidate location. The candidate list
 contains only file, line, exact evidence, and a concise objective defect claim; it does not contain
 the primary reviewer's supporting explanation or proposed severity. The claim is an allegation,
@@ -403,15 +231,266 @@ operation failure or significant data loss; CRITICAL = demonstrated security bou
 or widespread catastrophic data loss. Do not assume an exploit or deployment context.
 Explain concrete evidence. Do not invent requirements or add findings. Return only the decision schema.
 """;
+
+    private static final String CLASSIFICATION = """
+
+For each finding classify claimType as multiple_occurrences whenever the defect depends on
+two or more occurrences (including duplicate definitions, keys, calls or behavior), other otherwise,
+or uncertain if unclear. Independently classify claimNature as runtime for an alleged runtime failure,
+test_assertion_change for a removed or weakened test assertion without a demonstrated runtime defect,
+other for other claims, or uncertain if unclear. Both classifications are required.
+""";
+
+    private static final class Accepted {
+        final List<Object> candidates = new ArrayList<>();
+        final List<String> types = new ArrayList<>();
+        final List<String> natures = new ArrayList<>();
+    }
+
+    private static final class PinnedHeadUnavailable extends Exception {
+        PinnedHeadUnavailable(Exception cause) { super("Pinned head unavailable for repaired coordinate", cause); }
+    }
+
+    private record Judgment(boolean eligible, String outcome, String evidenceStatus,
+            Map<String, Object> check, boolean citationRetry) {}
+
+    @Override
+    public ModelGeneration generate(String system, String context, Map<String, Object> schema)
+            throws Exception {
+        var generated = classified(primary, system, context, schema);
+        Map<String, Object> output;
+        try {
+            output = root(generated);
+        } catch (Exception invalid) {
+            incomplete = true;
+            throw invalid;
+        }
+        List<Map<String, Object>> handoff =
+                primary instanceof DiscoveryReviewer discovery ? discovery.handoff() : List.of();
+        var selected = new LinkedHashMap<String, Map<Integer, String>>();
+        for (Object value : Json.list(Json.object(context).get("files"))) {
+            var file = Json.map(value);
+            selected.put(Json.text(file, "path"), ReviewEngine.addedLines(Json.text(file, "patch")));
+        }
+        var record = new LinkedHashMap<String, Object>();
+        record.put("primaryFindings", output.get("findings"));
+        record.put("files", List.copyOf(selected.keySet()));
+        record.put("verifier", verifier.name());
+        batches.add(record);
+        var repairs = new ArrayList<Map<String, Object>>();
+        record.put("coordinateRepairs", repairs);
+        long[] usage = {generated.durationMillis(), generated.promptTokens(), generated.outputTokens()};
+        var accepted = new Accepted();
+        var base = output;
+        try {
+            var rejected = new ArrayList<Map<String, Object>>();
+            partition(Json.list(output.get("findings")), selected, accepted, rejected, repairs, false);
+            if (!rejected.isEmpty()) {
+                // One structured retry scoped to the rejected candidates; accepted ones are kept as they are.
+                var retry = new LinkedHashMap<String, Object>();
+                retry.put("previousStatus", rejected.getFirst().get("status"));
+                retry.put("previousFailureDetail", rejected.getFirst().get("detail"));
+                retry.put("previousPrimaryFindings", rejected.stream().map(item -> item.get("finding")).toList());
+                record.put("retry", retry);
+                List<Map<String, Object>> unrecovered = new ArrayList<>();
+                try {
+                    var again = classified(primary instanceof DiscoveryReviewer discovery ? discovery.initial() : primary,
+                            system + retryNote(rejected), context, schema);
+                    add(usage, again);
+                    var retried = root(again);
+                    retry.put("primaryFindings", retried.get("findings"));
+                    int before = accepted.candidates.size();
+                    partition(Json.list(retried.get("findings")), selected, accepted, unrecovered, repairs, true);
+                    retry.put("recovered", accepted.candidates.size() - before);
+                    if (before == 0) base = retried;
+                } catch (PinnedHeadUnavailable | InterruptedException stop) {
+                    throw stop;
+                } catch (Exception failure) {
+                    retry.put("failure", failure.getClass().getSimpleName());
+                    unrecovered = rejected;
+                }
+                if (!unrecovered.isEmpty()) {
+                    // The lost candidates keep their files partial even when other candidates are published.
+                    incomplete = true;
+                    record.put("unrecoveredCandidates", unrecovered.stream().map(CandidateVerifier::rejection).toList());
+                    record.put("primaryFailureDetail", unrecovered.getFirst().get("detail"));
+                }
+            }
+        } catch (PinnedHeadUnavailable unavailable) {
+            incomplete = true;
+            record.put("status", "verification-failed");
+            record.put("failure", unavailable.getCause().getClass().getSimpleName());
+            record.put("failureDetail", unavailable.getMessage());
+            return withheld(output, "Candidate verification incomplete; findings withheld pending further analysis.",
+                    "Changes reviewed; candidate verification remains incomplete.", usage);
+        }
+        if (accepted.candidates.isEmpty()) {
+            if (record.containsKey("unrecoveredCandidates")) {
+                record.put("status", "invalid-primary-withheld");
+                record.put("failureDetail", record.get("primaryFailureDetail"));
+                return withheld(base, "Primary evidence validation failed; candidates withheld pending further analysis.",
+                        "Changes reviewed; primary candidate evidence requires further analysis.", usage);
+            }
+            record.put("status", "no-candidates; verifier not called");
+            var clean = new LinkedHashMap<>(base);
+            clean.put("findings", List.of());
+            return generation(clean, usage);
+        }
+        return verify(base, accepted, handoff, record, context, usage);
+    }
+
+    private ModelGeneration classified(ReviewModel model, String system, String context, Map<String, Object> schema)
+            throws Exception {
+        try {
+            return model.generate(system + CLASSIFICATION, context, primarySchema(schema));
+        } catch (Exception failure) {
+            incomplete = true;
+            throw failure;
+        }
+    }
+
+    private static Map<String, Object> root(ModelGeneration generated) throws Exception {
+        var output = Json.object(generated.content());
+        ReviewEngine.validateRoot(output);
+        return output;
+    }
+
+    private static void add(long[] usage, ModelGeneration generated) {
+        usage[0] += generated.durationMillis();
+        usage[1] += generated.promptTokens();
+        usage[2] += generated.outputTokens();
+    }
+
+    private static ModelGeneration generation(Map<String, Object> output, long[] usage) throws Exception {
+        return new ModelGeneration(Json.write(output), usage[0], usage[1], usage[2]);
+    }
+
+    private static ModelGeneration withheld(Map<String, Object> output, String summary, String description,
+            long[] usage) throws Exception {
+        var withheld = new LinkedHashMap<>(output);
+        withheld.put("findings", List.of());
+        withheld.put("summary", summary);
+        if (withheld.containsKey("changeDescription")) withheld.put("changeDescription", description);
+        return generation(withheld, usage);
+    }
+
+    private static Map<String, Object> rejection(Map<String, Object> item) {
+        var finding = item.get("finding") instanceof Map<?, ?> ? Json.map(item.get("finding")) : Map.<String, Object>of();
+        var result = new LinkedHashMap<String, Object>();
+        result.put("file", finding.get("file") instanceof String path ? path : null);
+        result.put("line", finding.get("line"));
+        result.put("status", item.get("status"));
+        result.put("detail", item.get("detail"));
+        return result;
+    }
+
+    /** Validates each primary candidate independently; invalid ones are rejected without affecting the rest. */
+    private void partition(List<?> findings, Map<String, Map<Integer, String>> selected, Accepted accepted,
+            List<Map<String, Object>> rejected, List<Map<String, Object>> repairs, boolean retry)
+            throws PinnedHeadUnavailable {
+        for (int i = 0; i < findings.size(); i++) {
+            Object value = findings.get(i);
+            String status = "invalid-primary-evidence", type = "", nature = "";
+            var candidate = new LinkedHashMap<String, Object>();
+            try {
+                candidate.putAll(Json.map(value));
+                Object rawType = candidate.remove("claimType"), rawNature = candidate.remove("claimNature");
+                type = rawType instanceof String text ? text : "";
+                nature = rawNature instanceof String text ? text : "";
+                Map<String, Object> repair = null;
+                try {
+                    ReviewEngine.validateFinding(candidate, selected);
+                } catch (IllegalArgumentException invalid) {
+                    repair = contextReader == null ? null
+                            : repairCoordinate(candidate, selected, i, contextReader.canProveLine());
+                    if (repair == null) throw invalid;
+                    ReviewEngine.validateFinding(candidate, selected);
+                    if (retry) {
+                        repair = new LinkedHashMap<>(repair);
+                        repair.put("retry", true);
+                    }
+                    repairs.add(repair);
+                }
+                status = "invalid-primary-claim";
+                if (!CLAIM_TYPES.contains(type) || !CLAIM_NATURES.contains(nature))
+                    throw new IllegalArgumentException("Primary finding lacks a valid claim classification");
+                Object claim = candidate.get("claim");
+                if (!(claim instanceof String text) || text.isBlank() || ReviewEngine.controlText(text)
+                        || text.length() > 500)
+                    throw new IllegalArgumentException("Primary finding lacks a valid objective defect claim");
+                if (repair != null) {
+                    // An ambiguous quotation is a primary evidence error, not a coordinate to guess.
+                    status = "invalid-primary-evidence; repaired coordinate not unique";
+                    String path = Json.text(candidate, "file");
+                    int line = ((Number) candidate.get("line")).intValue();
+                    boolean unique;
+                    try {
+                        unique = contextReader.hasUniqueExactLine(path, line,
+                                ((Number) repair.get("originalLine")).intValue(), selected.get(path).get(line),
+                                Json.text(candidate, "evidence"));
+                    } catch (Exception unavailable) {
+                        throw new PinnedHeadUnavailable(unavailable);
+                    }
+                    if (!unique)
+                        throw new IllegalArgumentException(
+                                "Repaired evidence is absent, mismatched, or nonunique in pinned head");
+                }
+            } catch (RuntimeException invalid) {
+                var item = new LinkedHashMap<String, Object>();
+                item.put("finding", value);
+                item.put("status", status);
+                item.put("detail", String.valueOf(invalid.getMessage()));
+                rejected.add(item);
+                continue;
+            }
+            boolean duplicate = false;
+            for (int k = 0; k < accepted.candidates.size() && !duplicate; k++)
+                duplicate = accepted.candidates.get(k).equals(candidate)
+                        && accepted.types.get(k).equals(type) && accepted.natures.get(k).equals(nature);
+            if (duplicate) continue;
+            accepted.candidates.add(candidate);
+            accepted.types.add(type);
+            accepted.natures.add(nature);
+        }
+    }
+
+    private static String retryNote(List<Map<String, Object>> rejected) throws Exception {
+        var items = new ArrayList<Object>();
+        for (var item : rejected) {
+            var finding = item.get("finding") instanceof Map<?, ?> ? Json.map(item.get("finding")) : Map.<String, Object>of();
+            items.add(Map.of("file", String.valueOf(finding.get("file")), "line", String.valueOf(finding.get("line")),
+                    "evidence", String.valueOf(finding.get("evidence")), "claim", String.valueOf(finding.get("claim")),
+                    "rejection", String.valueOf(item.get("detail"))));
+        }
+        return "\nYOUR PREVIOUS RESPONSE FOR THIS SAME INPUT WAS REJECTED FOR THESE FINDINGS: " + Json.write(items) + """
+
+Retry once for the rejected findings only; other findings were accepted and must not be repeated.
+Return the same schema whose findings contain only corrected versions of the rejected findings.
+Every finding must use a line number that is a key of that file's addedLines mapping and evidence must
+equal that mapping's exact text for the line. A claim must be one concise objective sentence, and both
+claim classifications are required. Omit any finding you cannot anchor to an added line; an empty
+findings array is valid.
+""";
+    }
+
+    private ModelGeneration verify(Map<String, Object> output, Accepted accepted, List<Map<String, Object>> handoff,
+            Map<String, Object> record, String context, long[] usage) throws Exception {
+        var candidates = accepted.candidates;
+        var claimTypes = accepted.types;
+        var claimNatures = accepted.natures;
+        var blindCandidates = candidates.stream().map(CandidateVerifier::blindCandidate).toList();
+        try {
             CandidateContext.InputFits requestFits = input -> {
-                var budget = verifier.inputBudget(verifierSystem, input, SCHEMA);
+                var budget = verifier.inputBudget(VERIFIER_SYSTEM, input, SCHEMA);
                 return budget == null || budget.fits();
             };
             boolean investigating = investigator != null && contextReader != null && contextReader.canInvestigate();
+            // Lookups that informed discovery are re-executed against the pinned head for the verifier.
+            boolean handingOff = !handoff.isEmpty() && contextReader != null;
             String verificationInput;
             if (contextReader == null)
                 verificationInput = Json.write(Map.of("change", Json.object(context), "candidates", blindCandidates));
-            else if (!investigating)
+            else if (!investigating && !handingOff)
                 verificationInput = contextReader.input(context, blindCandidates, inputBytes, candidates, requestFits);
             else {
                 // Optional same-file context must leave room for lookups of callers, definitions and contracts.
@@ -427,20 +506,27 @@ Explain concrete evidence. Do not invent requirements or add findings. Return on
             }
             if (contextReader != null)
                 record.put("contextUnavailableCandidates", contextReader.unavailableCandidateIndices());
-            ModelGeneration asked = null;
+            var lookups = new ArrayList<Object>(handoff);
             if (investigating) {
                 // Optional context: a failed investigation never blocks or replaces verification.
-                List<?> requests = List.of();
                 try {
-                    asked = investigator.generate(INVESTIGATION_SYSTEM, verificationInput, INVESTIGATION_SCHEMA);
-                    requests = Json.list(Json.object(asked.content()).get("requests"));
+                    var asked = investigator.generate(INVESTIGATION_SYSTEM, verificationInput, INVESTIGATION_SCHEMA);
+                    add(usage, asked);
+                    lookups.addAll(Json.list(Json.object(asked.content()).get("requests")));
+                } catch (InterruptedException interrupted) {
+                    throw interrupted;
                 } catch (Exception unavailable) {
                     record.put("investigationFailure", unavailable.getClass().getSimpleName());
                 }
+            }
+            if (handingOff) record.put("discoveryHandoff", handoff.size());
+            if (investigating || handingOff) {
                 try {
                     verificationInput = contextReader.withInvestigation(
-                            verificationInput, requests, blindCandidates, inputBytes, requestFits);
+                            verificationInput, lookups, blindCandidates, inputBytes, requestFits);
                     record.put("investigation", contextReader.investigationLog());
+                } catch (InterruptedException interrupted) {
+                    throw interrupted;
                 } catch (Exception unavailable) {
                     record.putIfAbsent("investigationFailure", unavailable.getClass().getSimpleName());
                 }
@@ -463,7 +549,7 @@ Explain concrete evidence. Do not invent requirements or add findings. Return on
                         "Verifier context would exceed the input budget; original context was not"
                                 + " truncated");
             }
-            var requestBudget = verifier.inputBudget(verifierSystem, verificationInput, SCHEMA);
+            var requestBudget = verifier.inputBudget(VERIFIER_SYSTEM, verificationInput, SCHEMA);
             if (requestBudget != null)
                 record.put("requestBudget", Map.of(
                         "requestBytes", requestBudget.requestBytes(),
@@ -471,190 +557,125 @@ Explain concrete evidence. Do not invent requirements or add findings. Return on
                         "outputTokens", requestBudget.outputTokens(),
                         "marginTokens", requestBudget.marginTokens(),
                         "includesRetry", verifier instanceof JsonRetryModel));
-            checked = verifier.generate(verifierSystem, verificationInput, SCHEMA);
-            var response = Json.object(checked.content());
-            if (!response.keySet().equals(Set.of("decisions")))
-                throw new IllegalArgumentException("Invalid verifier root");
-            var decisions = Json.list(response.get("decisions"));
-            if (decisions.size() != candidates.size())
-                throw new IllegalArgumentException("Missing verifier decisions");
-            var seen = new java.util.HashSet<Integer>();
+            var checked = verifier.generate(VERIFIER_SYSTEM, verificationInput, SCHEMA);
+            add(usage, checked);
+            var decided = new java.util.TreeMap<Integer, Map<String, Object>>();
+            String failure = decisions(checked.content(), candidates.size(), decided, null);
+            var problems = new java.util.TreeMap<Integer, String>();
+            for (int index = 0; index < candidates.size(); index++)
+                if (!decided.containsKey(index))
+                    problems.put(index, failure == null ? "Missing verifier decisions" : failure);
+            var judged = new java.util.TreeMap<Integer, Judgment>();
+            for (var entry : decided.entrySet())
+                judged.put(entry.getKey(), judge(entry.getKey(), entry.getValue(), candidates, claimTypes,
+                        claimNatures, verificationPayload));
+            for (var entry : judged.entrySet())
+                if (entry.getValue().citationRetry())
+                    problems.putIfAbsent(entry.getKey(), "supported verdict whose cited pinned evidence could not"
+                            + " be validated (" + entry.getValue().evidenceStatus() + ")");
+            if (!problems.isEmpty()) {
+                // One retry for only the affected indexes, on the same input; valid decisions are kept.
+                var retry = new LinkedHashMap<String, Object>();
+                retry.put("indexes", List.copyOf(problems.keySet()));
+                retry.put("reasons", List.copyOf(problems.values()));
+                record.put("decisionRetry", retry);
+                String retrySystem = VERIFIER_SYSTEM + decisionRetryNote(problems);
+                var budget = verifier.inputBudget(retrySystem, verificationInput, SCHEMA);
+                if (budget != null && !budget.fits()) retry.put("failure", "context-budget-exceeded");
+                else {
+                    try {
+                        var again = verifier.generate(retrySystem, verificationInput, SCHEMA);
+                        add(usage, again);
+                        var redecided = new java.util.TreeMap<Integer, Map<String, Object>>();
+                        String retryFailure = decisions(again.content(), candidates.size(), redecided, problems.keySet());
+                        var recovered = new ArrayList<Integer>();
+                        for (int index : problems.keySet()) {
+                            if (!redecided.containsKey(index)) continue;
+                            decided.put(index, redecided.get(index));
+                            judged.put(index, judge(index, redecided.get(index), candidates, claimTypes,
+                                    claimNatures, verificationPayload));
+                            recovered.add(index);
+                        }
+                        retry.put("recovered", recovered);
+                        if (retryFailure != null) retry.put("failureDetail", retryFailure);
+                    } catch (InterruptedException interrupted) {
+                        throw interrupted;
+                    } catch (Exception unavailable) {
+                        retry.put("failure", unavailable.getClass().getSimpleName());
+                    }
+                }
+            }
+            if (judged.isEmpty())
+                throw new IllegalArgumentException(failure == null ? "Missing verifier decisions" : failure);
             var supported = new ArrayList<Object>();
             var refuted = new ArrayList<Object>();
-            int unresolved = 0, contextFailures = 0;
             var withheld = new ArrayList<Object>();
             var evidenceChecks = new ArrayList<Object>();
-            for (Object value : decisions) {
-                var decision = new LinkedHashMap<>(Json.map(value));
-                // Legacy decisions without counterEvidence can never prove a refutation.
-                decision.putIfAbsent("counterEvidence", List.of());
-                Object raw = decision.get("index");
-                if (!decision.keySet().equals(Set.of("index", "verdict", "reason", "claimType", "claimNature",
-                                "occurrences", "runtimeEvidence", "causalExplanation", "counterEvidence"))
-                        || !(raw instanceof Integer || raw instanceof Long)
-                        || ((Number) raw).longValue() < 0
-                        || ((Number) raw).longValue() >= candidates.size()
-                        || !seen.add(((Number) raw).intValue())
-                        || Json.text(decision, "reason").isBlank()
-                        || Json.text(decision, "reason").length() > 4000)
-                    throw new IllegalArgumentException("Invalid verifier decision");
-                String verdict = Json.text(decision, "verdict");
-                if (!Set.of("supported", "disputed", "uncertain").contains(verdict))
-                    throw new IllegalArgumentException("Invalid verifier verdict");
-                int index = ((Number) raw).intValue();
-                String type = Json.text(decision, "claimType");
-                String nature = Json.text(decision, "claimNature");
-                if (!CLAIM_TYPES.contains(type)
-                        || !CLAIM_NATURES.contains(nature)
-                        || !(decision.get("occurrences") instanceof List<?> occurrences)
-                        || !(decision.get("runtimeEvidence") instanceof List<?> runtimeEvidence)
-                        || !(decision.get("counterEvidence") instanceof List<?> counterEvidence)
-                        || !(decision.get("causalExplanation") instanceof Map<?, ?>))
-                    throw new IllegalArgumentException("Invalid structured verifier evidence");
-                var causal = Json.map(decision.get("causalExplanation"));
-                if (!causal.keySet().equals(Set.of("trigger", "executionPath", "effect")))
-                    throw new IllegalArgumentException("Invalid causal explanation");
-                for (String field : List.of("trigger", "executionPath", "effect"))
-                    if (!(causal.get(field) instanceof String text) || text.length() > 4000)
-                        throw new IllegalArgumentException("Invalid causal explanation");
-                boolean eligible = verdict.equals("supported")
-                        && type.equals(claimTypes.get(index))
-                        && nature.equals(claimNatures.get(index))
-                        && !type.equals("uncertain")
-                        && !Set.of("uncertain", "test_assertion_change").contains(nature);
-                boolean candidateUnavailable = contextReader != null && contextReader.unavailableCandidate(index);
-                if (candidateUnavailable) eligible = false;
-                boolean excerptInsufficient = eligible && contextReader != null
-                        && contextReader.usesExcerpt(Json.text(Json.map(candidates.get(index)), "file"))
-                        && !type.equals("multiple_occurrences");
-                if (excerptInsufficient) eligible = false;
-                String evidenceStatus = eligible ? "verified"
-                        : candidateUnavailable ? "candidate-context-unavailable"
-                        : excerptInsufficient ? "partial-excerpt-insufficient"
-                        : "classification-or-verdict-not-eligible";
-                String evidenceFailure = candidateUnavailable ? contextReader.unavailableReason(index) : null;
-                try {
-                    if (eligible && type.equals("multiple_occurrences"))
-                        eligible = contextReader != null
-                                && contextReader.verifyOccurrences(
-                                        Json.map(candidates.get(index)), occurrences, verificationPayload);
-                    // Occurrences are proof only for duplication claims; elsewhere they stand in for missing runtime evidence.
-                    if (!eligible && evidenceStatus.equals("verified"))
-                        evidenceStatus = "multiple-occurrence-evidence-unverified";
-                    List<?> runtimeProof = runtimeEvidence.isEmpty() && !type.equals("multiple_occurrences")
-                            ? occurrences : runtimeEvidence;
-                    if (eligible && nature.equals("runtime"))
-                        eligible = !Json.text(causal, "trigger").isBlank()
-                                && !Json.text(causal, "executionPath").isBlank()
-                                && !Json.text(causal, "effect").isBlank() && contextReader != null
-                                && contextReader.verifyRuntimeEvidence(runtimeProof, verificationPayload);
-                    else if (eligible) eligible = runtimeEvidence.isEmpty();
-                    if (!eligible && evidenceStatus.equals("verified"))
-                        evidenceStatus = "runtime-evidence-unverified";
-                } catch (Exception unavailable) {
-                    eligible = false;
-                    evidenceStatus = "pinned-evidence-unavailable";
-                    evidenceFailure = unavailable.getClass().getSimpleName();
+            var decisionList = new ArrayList<Object>();
+            var incompleteCandidates = new ArrayList<Object>();
+            int contextFailures = 0;
+            for (int index = 0; index < candidates.size(); index++) {
+                var candidate = Json.map(candidates.get(index));
+                var judgment = judged.get(index);
+                if (judgment == null) {
+                    // A missing judgment is a technical failure for this candidate only.
+                    incomplete = true;
+                    var item = new LinkedHashMap<String, Object>();
+                    item.put("index", index);
+                    item.put("file", candidate.get("file"));
+                    item.put("line", candidate.get("line"));
+                    item.put("detail", problems.get(index));
+                    incompleteCandidates.add(item);
+                    evidenceChecks.add(Map.of("index", index, "status", "verifier-decision-unavailable",
+                            "outcome", "verification-failed"));
+                    continue;
                 }
-                // Evidence gate: publication rests on verified independent evidence and a causal account,
-                // not on both models choosing the same classification label.
-                String evidenceGate = "verdict-not-supported";
-                if (verdict.equals("supported")) {
-                    try {
-                        var candidate = Json.map(candidates.get(index));
-                        evidenceGate = candidateUnavailable ? "candidate-context-unavailable"
-                                : nature.equals("test_assertion_change")
-                                        || "test_assertion_change".equals(claimNatures.get(index))
-                                        ? "test-assertion-change"
-                                : contextReader != null && contextReader.usesExcerpt(Json.text(candidate, "file"))
-                                        && !type.equals("multiple_occurrences") ? "partial-excerpt-insufficient"
-                                : Json.text(causal, "trigger").isBlank() || Json.text(causal, "executionPath").isBlank()
-                                        || Json.text(causal, "effect").isBlank() ? "causal-explanation-missing"
-                                : contextReader == null || !contextReader.verifyIndependentEvidence(
-                                        candidate, runtimeEvidence, verificationPayload)
-                                        ? "independent-evidence-unverified"
-                                : type.equals("multiple_occurrences") && !contextReader.verifyOccurrences(
-                                        candidate, occurrences, verificationPayload)
-                                        ? "multiple-occurrence-evidence-unverified"
-                                : "publishable";
-                    } catch (Exception unavailable) {
-                        evidenceGate = "pinned-evidence-unavailable";
-                        if (publicationGate.equals("evidence")) evidenceFailure = unavailable.getClass().getSimpleName();
-                    }
-                }
-                if (publicationGate.equals("evidence")) {
-                    eligible = evidenceGate.equals("publishable");
-                    evidenceStatus = eligible ? "verified"
-                            : evidenceGate.equals("verdict-not-supported") ? "classification-or-verdict-not-eligible"
-                            : evidenceGate;
-                }
-                var evidenceCheck = new LinkedHashMap<String, Object>();
-                evidenceCheck.put("index", index);
-                evidenceCheck.put("status", evidenceStatus);
-                evidenceCheck.put("evidenceGate", evidenceGate);
-                if (evidenceFailure != null) evidenceCheck.put("failure", evidenceFailure);
-                String outcome = eligible ? "published" : "unresolved";
-                if (!eligible && verdict.equals("disputed")) {
-                    boolean proven = false;
-                    try {
-                        proven = contextReader != null && contextReader.verifyIndependentEvidence(
-                                Json.map(candidates.get(index)), counterEvidence, verificationPayload);
-                    } catch (Exception unavailable) {
-                        evidenceCheck.put("counterEvidenceFailure", unavailable.getClass().getSimpleName());
-                    }
-                    evidenceCheck.put("counterEvidence", proven ? "verified" : "unverified");
-                    if (proven) outcome = "refuted";
-                }
-                if (outcome.equals("unresolved") && !Set.of("candidate-context-unavailable", "pinned-evidence-unavailable").contains(evidenceStatus))
-                    outcome = "withheld-unproven";
-                evidenceCheck.put("outcome", outcome);
-                evidenceChecks.add(evidenceCheck);
-                if (eligible) supported.add(candidates.get(index));
-                else if (outcome.equals("refuted")) {
-                    var candidate = Json.map(candidates.get(index));
+                var decision = decided.get(index);
+                decisionList.add(decision);
+                evidenceChecks.add(judgment.check());
+                if (judgment.eligible()) supported.add(candidates.get(index));
+                else if (judgment.outcome().equals("refuted")) {
                     var kept = new LinkedHashMap<String, Object>();
                     kept.put("file", candidate.get("file"));
                     kept.put("line", candidate.get("line"));
                     kept.put("severity", candidate.get("severity"));
                     kept.put("claim", candidate.get("claim"));
                     kept.put("reason", Json.text(decision, "reason"));
-                    kept.put("counterEvidence", counterEvidence);
+                    kept.put("counterEvidence", decision.get("counterEvidence"));
                     refuted.add(kept);
                 } else if (Set.of("candidate-context-unavailable", "pinned-evidence-unavailable")
-                        .contains(evidenceStatus)) {
+                        .contains(judgment.evidenceStatus())) {
                     // Missing pinned context is a technical failure, not a model judgment.
-                    unresolved++;
                     contextFailures++;
                     incomplete = true;
                 } else {
                     // Like hosted PR reviewers, an unproven candidate is silently withheld; it never blocks.
-                    unresolved++;
-                    var candidate = Json.map(candidates.get(index));
                     var kept = new LinkedHashMap<String, Object>();
                     kept.put("file", candidate.get("file"));
                     kept.put("line", candidate.get("line"));
                     kept.put("severity", candidate.get("severity"));
                     kept.put("claim", candidate.get("claim"));
-                    kept.put("verdict", verdict);
+                    kept.put("verdict", Json.text(decision, "verdict"));
                     kept.put("reason", Json.text(decision, "reason"));
                     withheld.add(kept);
                 }
             }
             record.put("status", contextFailures > 0 ? "context-unavailable"
+                    : !incompleteCandidates.isEmpty() ? "partially-verified"
                     : supported.size() == candidates.size() ? "supported" : "resolved");
+            if (!incompleteCandidates.isEmpty()) record.put("incompleteCandidates", incompleteCandidates);
             record.put("refuted", refuted);
             record.put("withheld", withheld);
-            record.put("decisions", decisions);
+            record.put("decisions", decisionList);
             record.put("evidenceChecks", evidenceChecks);
             var verifiedOutput = new LinkedHashMap<>(output);
             verifiedOutput.put("findings", supported);
             if (supported.size() != candidates.size() && verifiedOutput.containsKey("changeDescription"))
                 verifiedOutput.put("changeDescription", "Changes reviewed; disputed defect allegations were excluded from this file description.");
-            return new ModelGeneration(
-                    Json.write(verifiedOutput),
-                    generated.durationMillis() + checked.durationMillis() + (asked == null ? 0 : asked.durationMillis()),
-                    generated.promptTokens() + checked.promptTokens() + (asked == null ? 0 : asked.promptTokens()),
-                    generated.outputTokens() + checked.outputTokens() + (asked == null ? 0 : asked.outputTokens()));
+            return generation(verifiedOutput, usage);
+        } catch (InterruptedException interrupted) {
+            incomplete = true;
+            throw interrupted;
         } catch (Exception error) {
             incomplete = true;
             record.put("status", "verification-failed");
@@ -664,19 +685,199 @@ Explain concrete evidence. Do not invent requirements or add findings. Return on
             if (error instanceof IllegalArgumentException && error.getMessage() != null && error.getMessage().length() <= 200)
                 record.putIfAbsent("failureDetail", "Verifier response could not be validated: " + error.getMessage());
             record.putIfAbsent("failureDetail", "Verifier response or pinned context could not be validated.");
-            var withheld = new LinkedHashMap<>(output);
-            withheld.put("findings", List.of());
-            withheld.put("summary", "Candidate verification incomplete; findings withheld pending further analysis.");
-            if (withheld.containsKey("changeDescription"))
-                withheld.put("changeDescription", "Changes reviewed; candidate verification remains incomplete.");
-            return checked == null
-                    ? new ModelGeneration(Json.write(withheld), generated.durationMillis(), generated.promptTokens(), generated.outputTokens())
-                    : new ModelGeneration(
-                            Json.write(withheld),
-                            generated.durationMillis() + checked.durationMillis(),
-                            generated.promptTokens() + checked.promptTokens(),
-                            generated.outputTokens() + checked.outputTokens());
+            return withheld(output, "Candidate verification incomplete; findings withheld pending further analysis.",
+                    "Changes reviewed; candidate verification remains incomplete.", usage);
         }
+    }
+
+    private static String decisionRetryNote(Map<Integer, String> problems) throws Exception {
+        return "\nYOUR PREVIOUS DECISIONS FOR THIS SAME INPUT WERE MISSING OR INVALID FOR THESE CANDIDATE INDEXES: "
+                + Json.write(problems) + """
+
+Return decisions ONLY for those candidate indexes, exactly one decision per listed index, using the same
+schema and rules. Cite only exact pinned lines visible in the supplied context at their shown line numbers.
+If you cannot establish a verdict with such evidence, return uncertain.
+""";
+    }
+
+    /**
+     * Collects each valid decision independently. Returns the first validation failure, or null when every
+     * expected index has exactly one valid decision. With {@code allowed}, other indexes are ignored.
+     */
+    private static String decisions(String content, int count, Map<Integer, Map<String, Object>> into,
+            Set<Integer> allowed) {
+        Map<String, Object> response;
+        try {
+            response = Json.object(content);
+        } catch (Exception invalid) {
+            return "Invalid verifier root";
+        }
+        if (!response.keySet().equals(Set.of("decisions")) || !(response.get("decisions") instanceof List<?> items))
+            return "Invalid verifier root";
+        String failure = null;
+        var ambiguous = new java.util.HashSet<Integer>();
+        for (Object value : items) {
+            Integer index = value instanceof Map<?, ?> raw
+                    && (raw.get("index") instanceof Integer || raw.get("index") instanceof Long)
+                    && ((Number) raw.get("index")).longValue() >= 0 && ((Number) raw.get("index")).longValue() < count
+                    ? ((Number) raw.get("index")).intValue() : null;
+            if (index != null && allowed != null && !allowed.contains(index)) continue;
+            try {
+                var decision = validDecision(value, count);
+                if (ambiguous.contains(index) || into.containsKey(index))
+                    throw new IllegalArgumentException("Invalid verifier decision");
+                into.put(index, decision);
+            } catch (RuntimeException invalid) {
+                if (index != null) {
+                    into.remove(index);
+                    ambiguous.add(index);
+                }
+                if (failure == null)
+                    failure = invalid instanceof IllegalArgumentException && invalid.getMessage() != null
+                            ? invalid.getMessage() : "Invalid verifier decision";
+            }
+        }
+        if (failure == null && into.size() < (allowed == null ? count : allowed.size()))
+            failure = "Missing verifier decisions";
+        return failure;
+    }
+
+    private static Map<String, Object> validDecision(Object value, int count) {
+        var decision = new LinkedHashMap<>(Json.map(value));
+        // Legacy decisions without counterEvidence can never prove a refutation.
+        decision.putIfAbsent("counterEvidence", List.of());
+        Object raw = decision.get("index");
+        if (!decision.keySet().equals(Set.of("index", "verdict", "reason", "claimType", "claimNature",
+                        "occurrences", "runtimeEvidence", "causalExplanation", "counterEvidence"))
+                || !(raw instanceof Integer || raw instanceof Long)
+                || ((Number) raw).longValue() < 0
+                || ((Number) raw).longValue() >= count
+                || Json.text(decision, "reason").isBlank()
+                || Json.text(decision, "reason").length() > 4000)
+            throw new IllegalArgumentException("Invalid verifier decision");
+        if (!Set.of("supported", "disputed", "uncertain").contains(Json.text(decision, "verdict")))
+            throw new IllegalArgumentException("Invalid verifier verdict");
+        if (!CLAIM_TYPES.contains(Json.text(decision, "claimType"))
+                || !CLAIM_NATURES.contains(Json.text(decision, "claimNature"))
+                || !(decision.get("occurrences") instanceof List<?>)
+                || !(decision.get("runtimeEvidence") instanceof List<?>)
+                || !(decision.get("counterEvidence") instanceof List<?>)
+                || !(decision.get("causalExplanation") instanceof Map<?, ?>))
+            throw new IllegalArgumentException("Invalid structured verifier evidence");
+        var causal = Json.map(decision.get("causalExplanation"));
+        if (!causal.keySet().equals(Set.of("trigger", "executionPath", "effect")))
+            throw new IllegalArgumentException("Invalid causal explanation");
+        for (String field : List.of("trigger", "executionPath", "effect"))
+            if (!(causal.get(field) instanceof String text) || text.length() > 4000)
+                throw new IllegalArgumentException("Invalid causal explanation");
+        return decision;
+    }
+
+    private Judgment judge(int index, Map<String, Object> decision, List<Object> candidates, List<String> claimTypes,
+            List<String> claimNatures, Map<String, Object> verificationPayload) {
+        String verdict = Json.text(decision, "verdict");
+        String type = Json.text(decision, "claimType");
+        String nature = Json.text(decision, "claimNature");
+        var occurrences = (List<?>) decision.get("occurrences");
+        var runtimeEvidence = (List<?>) decision.get("runtimeEvidence");
+        var counterEvidence = (List<?>) decision.get("counterEvidence");
+        var causal = Json.map(decision.get("causalExplanation"));
+        boolean eligible = verdict.equals("supported")
+                && type.equals(claimTypes.get(index))
+                && nature.equals(claimNatures.get(index))
+                && !type.equals("uncertain")
+                && !Set.of("uncertain", "test_assertion_change").contains(nature);
+        boolean candidateUnavailable = contextReader != null && contextReader.unavailableCandidate(index);
+        if (candidateUnavailable) eligible = false;
+        boolean excerptInsufficient = eligible && contextReader != null
+                && contextReader.usesExcerpt(Json.text(Json.map(candidates.get(index)), "file"))
+                && !type.equals("multiple_occurrences");
+        if (excerptInsufficient) eligible = false;
+        String evidenceStatus = eligible ? "verified"
+                : candidateUnavailable ? "candidate-context-unavailable"
+                : excerptInsufficient ? "partial-excerpt-insufficient"
+                : "classification-or-verdict-not-eligible";
+        String evidenceFailure = candidateUnavailable ? contextReader.unavailableReason(index) : null;
+        try {
+            if (eligible && type.equals("multiple_occurrences"))
+                eligible = contextReader != null
+                        && contextReader.verifyOccurrences(
+                                Json.map(candidates.get(index)), occurrences, verificationPayload);
+            // Occurrences are proof only for duplication claims; elsewhere they stand in for missing runtime evidence.
+            if (!eligible && evidenceStatus.equals("verified"))
+                evidenceStatus = "multiple-occurrence-evidence-unverified";
+            List<?> runtimeProof = runtimeEvidence.isEmpty() && !type.equals("multiple_occurrences")
+                    ? occurrences : runtimeEvidence;
+            if (eligible && nature.equals("runtime"))
+                eligible = !Json.text(causal, "trigger").isBlank()
+                        && !Json.text(causal, "executionPath").isBlank()
+                        && !Json.text(causal, "effect").isBlank() && contextReader != null
+                        && contextReader.verifyRuntimeEvidence(runtimeProof, verificationPayload);
+            else if (eligible) eligible = runtimeEvidence.isEmpty();
+            if (!eligible && evidenceStatus.equals("verified"))
+                evidenceStatus = "runtime-evidence-unverified";
+        } catch (Exception unavailable) {
+            eligible = false;
+            evidenceStatus = "pinned-evidence-unavailable";
+            evidenceFailure = unavailable.getClass().getSimpleName();
+        }
+        // Evidence gate: publication rests on verified independent evidence and a causal account,
+        // not on both models choosing the same classification label.
+        String evidenceGate = "verdict-not-supported";
+        if (verdict.equals("supported")) {
+            try {
+                var candidate = Json.map(candidates.get(index));
+                evidenceGate = candidateUnavailable ? "candidate-context-unavailable"
+                        : nature.equals("test_assertion_change")
+                                || "test_assertion_change".equals(claimNatures.get(index))
+                                ? "test-assertion-change"
+                        : contextReader != null && contextReader.usesExcerpt(Json.text(candidate, "file"))
+                                && !type.equals("multiple_occurrences") ? "partial-excerpt-insufficient"
+                        : Json.text(causal, "trigger").isBlank() || Json.text(causal, "executionPath").isBlank()
+                                || Json.text(causal, "effect").isBlank() ? "causal-explanation-missing"
+                        : contextReader == null || !contextReader.verifyIndependentEvidence(
+                                candidate, runtimeEvidence, verificationPayload)
+                                ? "independent-evidence-unverified"
+                        : type.equals("multiple_occurrences") && !contextReader.verifyOccurrences(
+                                candidate, occurrences, verificationPayload)
+                                ? "multiple-occurrence-evidence-unverified"
+                        : "publishable";
+            } catch (Exception unavailable) {
+                evidenceGate = "pinned-evidence-unavailable";
+                if (publicationGate.equals("evidence")) evidenceFailure = unavailable.getClass().getSimpleName();
+            }
+        }
+        if (publicationGate.equals("evidence")) {
+            eligible = evidenceGate.equals("publishable");
+            evidenceStatus = eligible ? "verified"
+                    : evidenceGate.equals("verdict-not-supported") ? "classification-or-verdict-not-eligible"
+                    : evidenceGate;
+        }
+        var evidenceCheck = new LinkedHashMap<String, Object>();
+        evidenceCheck.put("index", index);
+        evidenceCheck.put("status", evidenceStatus);
+        evidenceCheck.put("evidenceGate", evidenceGate);
+        if (evidenceFailure != null) evidenceCheck.put("failure", evidenceFailure);
+        String outcome = eligible ? "published" : "unresolved";
+        if (!eligible && verdict.equals("disputed")) {
+            boolean proven = false;
+            try {
+                proven = contextReader != null && contextReader.verifyIndependentEvidence(
+                        Json.map(candidates.get(index)), counterEvidence, verificationPayload);
+            } catch (Exception unavailable) {
+                evidenceCheck.put("counterEvidenceFailure", unavailable.getClass().getSimpleName());
+            }
+            evidenceCheck.put("counterEvidence", proven ? "verified" : "unverified");
+            if (proven) outcome = "refuted";
+        }
+        if (outcome.equals("unresolved")
+                && !Set.of("candidate-context-unavailable", "pinned-evidence-unavailable").contains(evidenceStatus))
+            outcome = "withheld-unproven";
+        evidenceCheck.put("outcome", outcome);
+        // Only a supported verdict rejected for its citations is retried; judgments are never re-asked.
+        boolean citationRetry = !eligible && verdict.equals("supported") && Set.of("runtime-evidence-unverified",
+                "multiple-occurrence-evidence-unverified", "independent-evidence-unverified").contains(evidenceStatus);
+        return new Judgment(eligible, outcome, evidenceStatus, evidenceCheck, citationRetry);
     }
 
     private static Map<String, Object> repairCoordinate(
@@ -747,6 +948,8 @@ Explain concrete evidence. Do not invent requirements or add findings. Return on
             }
             if (!batch.containsKey("evidenceChecks"))
                 unverified += Json.list(batch.getOrDefault("primaryFindings", List.of())).size();
+            else unverified += Json.list(batch.getOrDefault("unrecoveredCandidates", List.of())).size()
+                    + Json.list(batch.getOrDefault("incompleteCandidates", List.of())).size();
         }
         report.put("refutedCandidates", refutedCandidates);
         report.put("withheldCandidates", withheldCandidates);
@@ -770,12 +973,23 @@ Explain concrete evidence. Do not invent requirements or add findings. Return on
             if ("complete".equals(report.get("status"))) report.put("status", "partial");
             var reasons = new LinkedHashMap<String, String>();
             for (var batch : batches) {
-                if (TERMINAL_BATCHES.contains(batch.get("status"))) continue;
+                var lost = new ArrayList<Object>(Json.list(batch.getOrDefault("unrecoveredCandidates", List.of())));
+                lost.addAll(Json.list(batch.getOrDefault("incompleteCandidates", List.of())));
+                boolean terminal = TERMINAL_BATCHES.contains(batch.get("status"));
+                if (terminal && lost.isEmpty()) continue;
                 String reason = partialReason(batch);
                 var paths = new java.util.LinkedHashSet<String>();
-                for (Object path : Json.list(batch.get("files"))) paths.add(String.valueOf(path));
-                for (Object value : Json.list(batch.get("primaryFindings")))
-                    if (Json.map(value).get("file") instanceof String path) paths.add(path);
+                var batchFiles = Json.list(batch.get("files"));
+                // Candidate-scoped losses mark only their own files; batch-level failures mark every file.
+                if (terminal)
+                    for (Object value : lost)
+                        if (Json.map(value).get("file") instanceof String path && batchFiles.contains(path))
+                            paths.add(path);
+                if (paths.isEmpty()) {
+                    for (Object path : batchFiles) paths.add(String.valueOf(path));
+                    for (Object value : Json.list(batch.get("primaryFindings")))
+                        if (Json.map(value).get("file") instanceof String path) paths.add(path);
+                }
                 for (String path : paths) reasons.merge(path, reason, (left, right) -> left.equals(right) ? left : left + "; " + right);
             }
             var normalized = Json.object(Json.write(report));
@@ -801,9 +1015,16 @@ Explain concrete evidence. Do not invent requirements or add findings. Return on
 
     private static String partialReason(Map<String, Object> batch) {
         String status = String.valueOf(batch.get("status"));
-        if (status.startsWith("invalid-primary"))
-            return "Primary candidate evidence remained invalid after one structured retry: "
-                    + batch.getOrDefault("failureDetail", status);
+        var parts = new ArrayList<String>();
+        if (status.startsWith("invalid-primary") || batch.containsKey("unrecoveredCandidates"))
+            parts.add("Primary candidate evidence remained invalid after one structured retry: "
+                    + batch.getOrDefault("primaryFailureDetail", status));
+        if (batch.get("incompleteCandidates") instanceof List<?> missing && !missing.isEmpty())
+            parts.add("Verifier decisions missing or invalid after one retry for " + missing.size()
+                    + " candidate(s): " + Json.map(missing.getFirst()).get("detail"));
+        if (!parts.isEmpty() && (TERMINAL_BATCHES.contains(status) || status.startsWith("invalid-primary")
+                || status.equals("partially-verified")))
+            return String.join("; ", parts);
         if (status.equals("verification-failed"))
             return "Candidate verification failed (" + batch.getOrDefault("failure", "unknown") + "): "
                     + batch.getOrDefault("failureDetail", "");

@@ -46,10 +46,10 @@ public class ReviewServiceTest {
             var report = Json.object(Json.write(session.review(source(1))));
             assertEquals(3, calls.get());
             assertEquals("partial", report.get("status"));
-            assertEquals("pending", Json.map(Json.list(report.get("coverage")).getFirst()).get("status"));
+            assertEquals("partial", Json.map(Json.list(report.get("coverage")).getFirst()).get("status"));
             assertTrue(Json.list(report.get("findings")).isEmpty());
             var batch = Json.map(Json.list(Json.map(report.get("discoveryPass")).get("batches")).getFirst());
-            assertEquals("incomplete", batch.get("status"));
+            assertEquals("failed-initial-findings-preserved", batch.get("status"));
             assertTrue(batch.get("failureDetail").toString().contains("budget exhausted"));
             var attempts = Json.list(Json.map(report.get("inference")).get("attempts"));
             assertEquals(List.of("primary", "clean-audit", "discovery"),
@@ -262,7 +262,8 @@ public class ReviewServiceTest {
                     "REVIEW_INVESTIGATION", "false", "REVIEW_TIMEOUT_SECONDS", "5");
             try (var session = new ReviewService(env, "github", "owner/repo")) {
                 var report = session.review(source());
-                assertEquals(2, thinking.size());
+                // Output-limit fallback, then one retry for the still-missing decision.
+                assertEquals(3, thinking.size());
                 assertEquals(true, thinking.get(0));
                 assertEquals(false, thinking.get(1));
                 var roles = Json.list(Json.map(Json.object(Json.write(report)).get("inference")).get("attempts"))
