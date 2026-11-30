@@ -44,6 +44,7 @@ Return the original review schema, including the claim classifications requested
     private CandidateContext contextReader;
     private List<Map<String, Object>> lastHandoff = List.of();
     private boolean incomplete;
+    private boolean contextUnavailable;
 
     DiscoveryReviewer(ReviewModel primary, ReviewModel discovery) {
         this(primary, discovery, true);
@@ -144,11 +145,18 @@ Return the original review schema, including the claim classifications requested
             record.put("failure", interrupted.getClass().getSimpleName());
             throw interrupted;
         } catch (Exception failure) {
+            record.put("failure", failure.getClass().getSimpleName());
+            record.put("failureDetail", String.valueOf(failure.getMessage()));
+            lastHandoff = List.of();
+            if (!propose) {
+                // Context-only enrichment proposes nothing: the batch keeps the standard verification context.
+                record.put("status", "context-unavailable");
+                contextUnavailable = true;
+                return first;
+            }
             // The additional pass is optional work: its failure keeps the initial findings for verification
             // and makes the batch's files partial, never a clean result.
             record.put("status", "failed-initial-findings-preserved");
-            record.put("failure", failure.getClass().getSimpleName());
-            record.put("failureDetail", String.valueOf(failure.getMessage()));
             incomplete = true;
             return first;
         }
@@ -194,6 +202,11 @@ Return the original review schema, including the claim classifications requested
     void annotate(Map<String, Object> report) throws Exception {
         report.put("discoveryPass", Map.of("version", VERSION, "batches", List.copyOf(batches),
                 "scope", "Additional discovery before candidate verification; not a guarantee of recall"));
+        if (contextUnavailable && report.get("warnings") instanceof List<?>) {
+            @SuppressWarnings("unchecked")
+            var warnings = (List<String>) report.get("warnings");
+            warnings.add("Discovery lookups were unavailable for some files; they were verified with the standard context");
+        }
         if (!incomplete) return;
         if ("complete".equals(report.get("status"))) report.put("status", "partial");
         var reasons = new LinkedHashMap<String, String>();

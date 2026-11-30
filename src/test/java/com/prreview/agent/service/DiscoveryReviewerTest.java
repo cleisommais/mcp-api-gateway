@@ -145,4 +145,23 @@ class DiscoveryReviewerTest {
         assertEquals("analyzed", coverage.get(2).get("status"));
         assertTrue(report.get("discoveryPass").toString().contains("failed-initial-findings-preserved"));
     }
+
+    @Test void contextOnlyFailureKeepsStandardVerificationAndCoverageWithAWarning() throws Exception {
+        var first = finding(1, "broken();");
+        var reviewer = new DiscoveryReviewer(model((system, input) -> output(List.of(first))),
+                model((system, input) -> { throw new java.io.IOException("Failed to read value"); }), false);
+        reviewer.setSource(context());
+        var generated = reviewer.generate("review", INPUT, ReviewEngine.SCHEMA);
+        assertEquals(List.of(first), Json.list(Json.object(generated.content()).get("findings")));
+        assertTrue(reviewer.handoff().isEmpty());
+        var report = new java.util.LinkedHashMap<String, Object>();
+        report.put("status", "complete");
+        report.put("coverage", List.of(Map.of("file", "A.java", "status", "analyzed")));
+        report.put("warnings", new java.util.ArrayList<String>());
+        reviewer.annotate(report);
+        assertEquals("complete", report.get("status"));
+        assertEquals("analyzed", Json.map(Json.list(report.get("coverage")).getFirst()).get("status"));
+        assertTrue(report.get("warnings").toString().contains("standard context"));
+        assertTrue(report.get("discoveryPass").toString().contains("context-unavailable"));
+    }
 }
