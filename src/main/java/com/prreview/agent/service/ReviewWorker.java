@@ -164,6 +164,12 @@ public final class ReviewWorker {
                                 }
 
                                 @Override
+                                public com.prreview.domain.model.PinnedTreeMatches searchTreeAtCommit(
+                                        String sha, java.util.List<String> literals) throws Exception {
+                                    return source.searchTreeAtCommit(sha, literals);
+                                }
+
+                                @Override
                                 public boolean isCurrent(ChangeSnapshot snap) throws Exception {
                                     return source.isCurrent(snap);
                                 }

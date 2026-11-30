@@ -120,7 +120,6 @@ class CandidateExcerptEndToEndTest {
                 report.put("fileReviews", Map.of());
                 report.put("warnings", new ArrayList<String>());
                 verifier.annotate(report);
-                assertEquals("partial", report.get("status"));
                 assertTrue(Json.list(report.get("findings")).isEmpty());
                 var batch = Json.map(Json.list(Json.map(report.get("verification")).get("batches")).getFirst());
                 assertEquals(5313, Json.map(Json.list(batch.get("primaryFindings")).getFirst()).get("line"));

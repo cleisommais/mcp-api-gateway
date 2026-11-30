@@ -60,6 +60,15 @@ public final class ReviewToolCatalog {
                             "path", Map.of("type", "string", "minLength", 1),
                             "literals", Map.of("type", "array", "minItems", 1, "maxItems", 8,
                                     "items", Map.of("type", "string", "minLength", 3, "maxLength", 200))));
+    public static final String TREE_SEARCH_DESCRIPTION =
+            "Find bounded snippets containing literals in verified text blobs of the pinned head tree.";
+    public static final Map<String, Object> TREE_SEARCH =
+            Map.of("type", "object", "additionalProperties", false,
+                    "required", List.of("sha", "literals"),
+                    "properties", Map.of(
+                            "sha", Map.of("type", "string", "pattern", "^[a-f0-9]{40}$"),
+                            "literals", Map.of("type", "array", "minItems", 1, "maxItems", 8,
+                                    "items", Map.of("type", "string", "minLength", 3, "maxLength", 200))));
     private static final Map<String, String> DESCRIPTIONS =
             Map.of(
                     "get_change_snapshot",
@@ -91,11 +100,16 @@ public final class ReviewToolCatalog {
         var expectedNames = new java.util.HashSet<>(DESCRIPTIONS.keySet());
         if (excerpts) expectedNames.add("get_file_excerpt");
         if (uniqueLine) expectedNames.add("check_unique_line");
-        if (lineSearch) expectedNames.add("find_lines");
+        if (lineSearch) expectedNames.addAll(List.of("find_lines", "search_tree"));
         if (tools.size() != expectedNames.size() || !names.equals(expectedNames)) {
             throw new SecurityException("Downstream catalog changed");
         }
         for (var tool : tools) {
+            if (tool.name().equals("search_tree")) {
+                if (!TREE_SEARCH.equals(tool.inputSchema()) || !TREE_SEARCH_DESCRIPTION.equals(tool.description()))
+                    throw new SecurityException("Downstream tree search catalog changed");
+                continue;
+            }
             if (tool.name().equals("find_lines")) {
                 if (!LINE_SEARCH.equals(tool.inputSchema()) || !LINE_SEARCH_DESCRIPTION.equals(tool.description()))
                     throw new SecurityException("Downstream line search catalog changed");
@@ -201,6 +215,12 @@ public final class ReviewToolCatalog {
                 result.put("github.find_lines", Map.of(
                         "type", "object", "properties", properties,
                         "required", List.of("jobId", "repository", "number", "sha", "path", "literals"),
+                        "additionalProperties", false));
+                var treeProperties = new LinkedHashMap<>(identity);
+                treeProperties.putAll(com.prreview.common.json.Json.map(TREE_SEARCH.get("properties")));
+                result.put("github.search_tree", Map.of(
+                        "type", "object", "properties", treeProperties,
+                        "required", List.of("jobId", "repository", "number", "sha", "literals"),
                         "additionalProperties", false));
             }
         }

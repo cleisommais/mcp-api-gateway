@@ -39,6 +39,7 @@ public final class ReviewService implements AutoCloseable {
     private final ProgressSink progressSink;
     private int expectedFiles;
     private CandidateVerifier verified;
+    private ReviewModel investigator;
     private final CleanReviewAuditor cleanAuditor;
     private final List<Map<String, Object>> jsonRetries = new ArrayList<>();
     private final ConcurrencyGate inferenceGate;
@@ -114,6 +115,18 @@ public final class ReviewService implements AutoCloseable {
                             primary,
                             create(true),
                             32768 - verifierOutput);
+            verified.setPublicationGate(value("REVIEW_PUBLICATION_GATE", "agreement"));
+            if (!value("REVIEW_INVESTIGATION", "true").equals("false")
+                    && value("VERIFIER_PROVIDER", "ollama").equals("ollama")) {
+                // Lookup planning needs no reasoning budget and reuses the resident verifier weights.
+                var planner = new OllamaModelClient(
+                        URI.create(value("OLLAMA_BASE_URL", "http://localhost:11435/")),
+                        value("VERIFIER_MODEL", "qwen3:14b"), 32768,
+                        Duration.ofSeconds(integer("REVIEW_TIMEOUT_SECONDS", 180, 1, 600)),
+                        OllamaModelClient.parseThinking("false"), 768);
+                providers.add(Map.of("role", "investigator", "provider", "ollama", "metadata", planner.metadata()));
+                investigator = new JsonRetryModel(limited(planner, "investigator", "ollama"), "investigator", jsonRetries);
+            }
             model = verified;
         } else model = primary;
     }
@@ -353,9 +366,13 @@ public final class ReviewService implements AutoCloseable {
                             .filter(file -> !"removed".equals(file.status()))
                             .map(com.prreview.domain.model.FileChange::path)
                             .toList());
-        if (verified != null && "github".equals(snapshot.platform()))
+        if (verified != null && "github".equals(snapshot.platform())) {
             verified.setLineFinder((path, literals) -> source.findLinesAtCommit(snapshot.headSha(), path, literals)
                     .checked(snapshot.headSha(), path, literals));
+            if (investigator != null)
+                verified.setInvestigation(investigator, literals -> source.searchTreeAtCommit(
+                        snapshot.headSha(), literals).checked(snapshot.headSha(), literals));
+        }
         if (!platform.equals(snapshot.platform()) || !repository.equals(snapshot.repository()))
             throw new SecurityException("Review source is outside the configured data scope");
         var report =

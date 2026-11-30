@@ -75,6 +75,66 @@ class GitHubExcerptTest {
     }
 
     @Test
+    void treeSearchIndexesVerifiedTextBlobsIncludingUnchangedFiles() throws Exception {
+        var blobs = new java.util.LinkedHashMap<String, byte[]>();
+        blobs.put("src/caller.ts", "import { target } from './target';\nexport function caller() {\n  return target(1);\n}\n"
+                .getBytes(StandardCharsets.UTF_8));
+        blobs.put("src/target.ts", "export function target(value: number) {\n  return value;\n}\n"
+                .getBytes(StandardCharsets.UTF_8));
+        blobs.put("img/logo.png", new byte[] {1, 2, 3});
+        blobs.put("src/binary.dat", new byte[] {(byte) 0xff, (byte) 0xfe, 0});
+        blobs.put("src/corrupt.ts", "target();\n".getBytes(StandardCharsets.UTF_8));
+        var entries = new ArrayList<Object>();
+        var bySha = new java.util.HashMap<String, Map<String, Object>>();
+        for (var blob : blobs.entrySet()) {
+            var data = blob(blob.getValue());
+            entries.add(Map.of("path", blob.getKey(), "type", "blob", "sha", data.get("sha"),
+                    "size", blob.getValue().length));
+            bySha.put(String.valueOf(data.get("sha")), blob.getKey().endsWith("corrupt.ts")
+                    ? blob("other();\n".getBytes(StandardCharsets.UTF_8)) : data);
+        }
+        entries.add(Map.of("path", "src", "type", "tree", "sha", "e".repeat(40)));
+        var requests = new ArrayList<String>();
+        var server = HttpServer.create(new InetSocketAddress("127.0.0.1", 0), 0);
+        server.createContext("/", exchange -> {
+            String path = exchange.getRequestURI().toString();
+            requests.add(path);
+            Object result = path.contains("/git/trees/") ? Map.of("truncated", false, "tree", entries)
+                    : path.contains("/git/blobs/") ? bySha.get(path.substring(path.lastIndexOf('/') + 1))
+                    : path.contains("/files?") ? List.of(Map.of("filename", "src/target.ts", "status", "modified",
+                            "patch", "@@ -1 +1 @@\n-a\n+b", "additions", 1, "deletions", 1))
+                    : Map.of("head", Map.of("sha", HEAD, "repo", Map.of("full_name", "fork/repo")),
+                            "base", Map.of("sha", "a".repeat(40)), "changed_files", 1,
+                            "title", "test", "body", "", "state", "open");
+            byte[] bytes = Json.write(result).getBytes(StandardCharsets.UTF_8);
+            exchange.sendResponseHeaders(200, bytes.length);
+            try (var out = exchange.getResponseBody()) { out.write(bytes); }
+        });
+        server.start();
+        try {
+            var source = new GitHubChangeSource(
+                    URI.create("http://127.0.0.1:" + server.getAddress().getPort() + "/"), "owner/repo", 1);
+            source.snapshot();
+            var found = source.searchTreeAtCommit(HEAD, List.of("target("));
+            // The declaration ranks first; the unchanged caller is found; the corrupt blob is not indexed.
+            assertEquals(List.of("src/target.ts", "src/caller.ts"),
+                    found.snippets().stream().map(snippet -> snippet.path()).toList());
+            assertEquals(3, found.snippets().get(1).line());
+            assertEquals(2, found.filesSearched());
+            assertFalse(found.complete());
+            assertTrue(requests.stream().noneMatch(path -> path.contains("/contents/")));
+            long blobReads = requests.stream().filter(path -> path.contains("/git/blobs/")).count();
+            source.searchTreeAtCommit(HEAD, List.of("caller"));
+            assertEquals(blobReads, requests.stream().filter(path -> path.contains("/git/blobs/")).count());
+            assertThrows(IllegalArgumentException.class,
+                    () -> source.searchTreeAtCommit("a".repeat(40), List.of("target(")));
+            assertThrows(IllegalArgumentException.class, () -> source.searchTreeAtCommit(HEAD, List.of("ab")));
+        } finally {
+            server.stop(0);
+        }
+    }
+
+    @Test
     void rejectsCorruptionInvalidUtf8BinaryAndOversizedExcerpt() throws Exception {
         byte[] content = "x\n".repeat(70_000).getBytes(StandardCharsets.UTF_8);
         var response = new AtomicReference<>(blob(content));

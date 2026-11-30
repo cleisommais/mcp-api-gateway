@@ -37,7 +37,7 @@ class McpGatewayExcerptTest {
             assertThrows(SecurityException.class, () -> ReviewToolCatalog.validate(proofs.catalog(), true));
         }
         try (var search = new StdioMcpClient("github", "owner/repo", 1, Map.of(), true, true, true)) {
-            assertEquals(6, search.catalog().size());
+            assertEquals(7, search.catalog().size());
             ReviewToolCatalog.validate(search.catalog(), true, true, true);
             assertThrows(SecurityException.class, () -> ReviewToolCatalog.validate(search.catalog(), true, true));
         }
@@ -66,8 +66,25 @@ class McpGatewayExcerptTest {
                         entry.toString());
             }
             assertEquals(1, backend.searches);
+
+            var tree = McpGatewayServiceTest.scope(true);
+            tree.put("literals", List.of("operationId"));
+            var found = (com.prreview.domain.model.PinnedTreeMatches)
+                    service.invoke("poc-worker", "github.search_tree", tree);
+            assertEquals("unchanged/Caller.java", found.snippets().getFirst().path());
+            for (var entry : List.of(
+                    Map.entry("sha", (Object) "a".repeat(40)), Map.entry("literals", List.of("ab")),
+                    Map.entry("literals", List.of()), Map.entry("repository", "owner/other"),
+                    Map.entry("path", "file.txt"))) {
+                var invalid = new java.util.HashMap<>(tree);
+                invalid.put(entry.getKey(), entry.getValue());
+                assertThrows(SecurityException.class, () -> service.invoke("poc-worker", "github.search_tree", invalid),
+                        entry.toString());
+            }
+            assertEquals(1, backend.treeSearches);
             backend.corrupt = true;
             assertThrows(java.io.IOException.class, () -> service.invoke("poc-worker", "github.find_lines", args));
+            assertThrows(java.io.IOException.class, () -> service.invoke("poc-worker", "github.search_tree", tree));
         }
     }
 
@@ -99,6 +116,13 @@ class McpGatewayExcerptTest {
             searches++;
             return new com.prreview.domain.model.PinnedLineMatches(sha, corrupt ? "other.txt" : path, "d".repeat(40),
                     literals, List.of(new PinnedFileExcerpt.Line(7, "  \"operationId\": \"x\"")), false);
+        }
+        int treeSearches;
+        public com.prreview.domain.model.PinnedTreeMatches searchTreeAtCommit(String sha, List<String> literals) {
+            treeSearches++;
+            return new com.prreview.domain.model.PinnedTreeMatches(corrupt ? "c".repeat(40) : sha, literals,
+                    List.of(new com.prreview.domain.model.PinnedTreeMatches.Snippet("unchanged/Caller.java", 7,
+                            List.of(new PinnedFileExcerpt.Line(7, "  \"operationId\": \"x\"")))), false, true, 3);
         }
         public void close() {}
     }

@@ -118,6 +118,12 @@ public final class McpGatewayService implements AutoCloseable {
                 }
 
                 @Override
+                public com.prreview.domain.model.PinnedTreeMatches searchTreeAtCommit(
+                        String sha, List<String> literals) throws Exception {
+                    return source.searchTreeAtCommit(sha, literals);
+                }
+
+                @Override
                 public boolean isCurrent(ChangeSnapshot snapshot) throws Exception {
                     return source.isCurrent(snapshot);
                 }
@@ -293,6 +299,18 @@ public final class McpGatewayService implements AutoCloseable {
                                     var matches = job.backend().findLinesAtCommit(sha, path, literals);
                                     if (matches == null) throw new java.io.IOException("Missing line search");
                                     yield matches.checked(sha, path, literals);
+                                }
+                                case "search_tree" -> {
+                                    List<String> literals;
+                                    try {
+                                        literals = com.prreview.domain.model.PinnedLineMatches.literals(
+                                                arguments.get("literals"));
+                                    } catch (IllegalArgumentException invalid) {
+                                        throw new SecurityException("Invalid tree search request");
+                                    }
+                                    var matches = job.backend().searchTreeAtCommit(sha, literals);
+                                    if (matches == null) throw new java.io.IOException("Missing tree search");
+                                    yield matches.checked(sha, literals);
                                 }
                                 default -> throw new SecurityException("Tool is not approved");
                             };

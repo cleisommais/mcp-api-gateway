@@ -23,6 +23,17 @@ final class CandidateContext {
     @FunctionalInterface interface LineFinder {
         com.prreview.domain.model.PinnedLineMatches find(String path, List<String> literals) throws Exception;
     }
+    @FunctionalInterface interface TreeSearcher {
+        com.prreview.domain.model.PinnedTreeMatches search(List<String> literals) throws Exception;
+    }
+    static final int INVESTIGATION_REQUESTS = 6;
+    private static final Set<String> COMMON_WORDS = Set.of("function", "return", "const", "await", "async",
+            "import", "export", "string", "number", "boolean", "undefined", "private", "public", "readonly",
+            "static", "extends", "implements", "constructor", "typeof", "instanceof", "default", "interface",
+            "protected", "abstract", "expect", "assert", "describe", "console", "length", "throws", "Promise");
+    private TreeSearcher treeSearcher;
+    private final Map<String, Map<Integer, String>> investigationLines = new HashMap<>();
+    private List<Object> investigationLog = List.of();
     private static final Pattern METHOD_KEY =
             Pattern.compile("^( *)\"(get|put|post|delete|patch|options|head|trace)\": \\{$");
     private static final Pattern PATH_KEY = Pattern.compile("^( *)\"(/[^\"]*)\": \\{$");
@@ -75,6 +86,8 @@ final class CandidateContext {
         unavailableCandidates.clear();
         unavailableReasons.clear();
         suppliedContractLines.clear();
+        investigationLines.clear();
+        investigationLog = List.of();
         if (candidates.size() > 20) throw new java.io.IOException("Too many candidates");
         var payload = new LinkedHashMap<String, Object>();
         payload.put("change", Json.object(context));
@@ -334,7 +347,7 @@ final class CandidateContext {
         return atLine && matches == 1;
     }
 
-    boolean verifyCounterEvidence(Map<String, Object> candidate, List<?> evidence, Map<String, Object> payload)
+    boolean verifyIndependentEvidence(Map<String, Object> candidate, List<?> evidence, Map<String, Object> payload)
             throws Exception {
         if (evidence.isEmpty() || evidence.size() > 3) return false;
         boolean independent = false;
@@ -381,7 +394,8 @@ final class CandidateContext {
         if (!(rawContext instanceof Map<?, ?>)) {
             boolean supplied = suppliedContractLines.getOrDefault(path, List.of()).stream()
                     .anyMatch(range -> range[0] <= line && line <= range[1]);
-            String known = supplied ? contractLines.getOrDefault(path, new TreeMap<>()).get((int) line) : null;
+            String known = supplied ? contractLines.getOrDefault(path, new TreeMap<>()).get((int) line)
+                    : investigationLines.getOrDefault(path, Map.of()).get((int) line);
             if (known == null || !matches(known, text, column, relaxed)) return null;
             return new Location(path, (int) line, (int) column, text, known);
         }
@@ -400,7 +414,8 @@ final class CandidateContext {
         String actual = rawLine.endsWith("\r") ? rawLine.substring(0, rawLine.length() - 1) : rawLine;
         if (!matches(actual, text, column, relaxed)) return null;
         if (!Boolean.TRUE.equals(visible.get("complete"))
-                && !visibleLine(visible, (int) line, rawLine)) return null;
+                && !visibleLine(visible, (int) line, rawLine)
+                && !actual.equals(investigationLines.getOrDefault(path, Map.of()).get((int) line))) return null;
         return new Location(path, (int) line, (int) column, text, actual);
     }
 
@@ -607,6 +622,144 @@ final class CandidateContext {
     }
 
     void setLineFinder(LineFinder finder) { lineFinder = finder; }
+    void setTreeSearcher(TreeSearcher searcher) { treeSearcher = searcher; }
+    boolean canInvestigate() { return treeSearcher != null; }
+    List<Object> investigationLog() { return investigationLog; }
+
+    /**
+     * Executes bounded, application-controlled lookups against the pinned head and appends their
+     * line-numbered results. Model requests come first; deterministic symbol lookups fill the rest.
+     * A lookup that fails or does not fit is omitted; it never fails verification.
+     */
+    String withInvestigation(String input, List<?> requests, List<?> candidates,
+            int budget, InputFits requestFits) throws Exception {
+        InputFits fitsInput = text -> text.getBytes(StandardCharsets.UTF_8).length <= budget
+                && requestFits.test(text);
+        var payload = new LinkedHashMap<>(Json.object(input));
+        var entries = new ArrayList<Object>();
+        var log = new ArrayList<Object>();
+        payload.put("pinnedInvestigation", entries);
+        payload.put("investigationScope", "Lookups executed by the application against the pinned head tree."
+                + " Results are bounded snippets; an empty search proves absence only when indexComplete is true"
+                + " and truncated is false.");
+        var planned = new ArrayList<Map<String, Object>>();
+        for (Object value : requests) if (value instanceof Map<?, ?>) planned.add(Json.map(value));
+        planned.addAll(seedRequests(candidates));
+        var seen = new HashSet<String>();
+        for (var request : planned) {
+            if (entries.size() >= INVESTIGATION_REQUESTS) break;
+            var entry = new LinkedHashMap<String, Object>();
+            var shown = new HashMap<String, Map<Integer, String>>();
+            String kind = String.valueOf(request.get("kind"));
+            String question = request.get("question") instanceof String text ? text.strip() : "";
+            if (!question.isEmpty()) entry.put("question", question.length() <= 200 ? question : question.substring(0, 200));
+            try {
+                if (kind.equals("search") && request.get("literal") instanceof String raw) {
+                    String literal = raw.strip();
+                    if (literal.length() < 3 || literal.length() > 200 || literal.indexOf('\n') >= 0
+                            || !seen.add("search:" + literal)) continue;
+                    var found = treeSearcher.search(List.of(literal));
+                    entry.put("search", literal);
+                    entry.put("filesSearched", found.filesSearched());
+                    entry.put("indexComplete", found.complete());
+                    entry.put("truncated", found.truncated());
+                    var results = new ArrayList<Object>();
+                    for (var snippet : found.snippets()) {
+                        var text = new StringBuilder();
+                        for (var line : snippet.lines()) {
+                            text.append(line.number()).append(": ").append(line.text()).append('\n');
+                            shown.computeIfAbsent(snippet.path(), ignored -> new HashMap<>())
+                                    .put(line.number(), line.text());
+                        }
+                        results.add(Map.of("file", snippet.path(), "lines", text.toString()));
+                    }
+                    entry.put("results", results);
+                } else if (kind.equals("read") && request.get("file") instanceof String file
+                        && (request.get("line") instanceof Integer || request.get("line") instanceof Long)) {
+                    int line = (int) Math.min(Integer.MAX_VALUE, ((Number) request.get("line")).longValue());
+                    if (line < 1 || file.isBlank() || file.startsWith("/") || file.contains("\\")
+                            || List.of(file.split("/", -1)).stream().anyMatch(part -> part.isEmpty()
+                                    || part.equals(".") || part.equals(".."))
+                            || !seen.add("read:" + file + ":" + line / 20)) continue;
+                    String[] lines = read(file).split("\n", -1);
+                    if (line > lines.length) continue;
+                    var text = new StringBuilder();
+                    for (int number = Math.max(1, line - 20); number <= Math.min(lines.length, line + 20); number++) {
+                        String actual = lines[number - 1].endsWith("\r")
+                                ? lines[number - 1].substring(0, lines[number - 1].length() - 1) : lines[number - 1];
+                        text.append(number).append(": ").append(actual).append('\n');
+                        shown.computeIfAbsent(file, ignored -> new HashMap<>()).put(number, actual);
+                    }
+                    entry.put("read", file);
+                    entry.put("lines", text.toString());
+                } else continue;
+            } catch (Exception unavailable) {
+                log.add(Map.of("request", request, "status", "unavailable",
+                        "failure", unavailable.getClass().getSimpleName()));
+                continue;
+            }
+            entries.add(entry);
+            // A large result set is reduced before the lookup is given up.
+            while (!fits(payload, fitsInput) && entry.get("results") instanceof List<?> results && results.size() > 2) {
+                var kept = new ArrayList<Object>(results.subList(0, results.size() / 2));
+                // Only lines that remain visible can later be cited as evidence.
+                shown.clear();
+                for (Object result : kept) {
+                    var snippet = Json.map(result);
+                    for (String visible : Json.text(snippet, "lines").split("\n")) {
+                        int separator = visible.indexOf(": ");
+                        if (separator < 1) continue;
+                        shown.computeIfAbsent(Json.text(snippet, "file"), ignored -> new HashMap<>())
+                                .put(Integer.parseInt(visible.substring(0, separator)), visible.substring(separator + 2));
+                    }
+                }
+                entry.put("results", kept);
+                entry.put("truncated", true);
+            }
+            if (!fits(payload, fitsInput)) {
+                entries.removeLast();
+                log.add(Map.of("request", request, "status", "context-budget-exceeded"));
+                continue;
+            }
+            for (var file : shown.entrySet())
+                investigationLines.computeIfAbsent(file.getKey(), ignored -> new HashMap<>()).putAll(file.getValue());
+            var summary = new LinkedHashMap<String, Object>();
+            summary.put("request", request);
+            summary.put("status", "included");
+            summary.put("results", entry.get("results") instanceof List<?> list ? list.size() : 1);
+            log.add(summary);
+        }
+        investigationLog = List.copyOf(log);
+        if (entries.isEmpty()) return input;
+        return Json.write(payload);
+    }
+
+    /** Deterministic lookups for symbols and routes named by the candidate evidence and claim. */
+    private static List<Map<String, Object>> seedRequests(List<?> candidates) {
+        var literals = new LinkedHashSet<String>();
+        for (int index = 0; index < candidates.size(); index++) {
+            var candidate = Json.map(candidates.get(index));
+            String claim = String.valueOf(candidate.getOrDefault("claim", ""));
+            String evidence = String.valueOf(candidate.getOrDefault("evidence", ""));
+            var quoted = Pattern.compile("`([^`\\n]{3,80})`|'(/[^'\\n]{3,80})'|\"(/[^\"\\n]{3,80})\"")
+                    .matcher(claim + "\n" + evidence);
+            int perCandidate = 0;
+            while (quoted.find() && perCandidate < 2) {
+                String literal = quoted.group(1) != null ? quoted.group(1)
+                        : quoted.group(2) != null ? quoted.group(2) : quoted.group(3);
+                literal = literal.replaceAll("\\(.*$", "").strip();
+                if (literal.length() >= 3 && literals.add(literal)) perCandidate++;
+            }
+            var names = Pattern.compile("[A-Za-z_$][A-Za-z0-9_$]{5,}").matcher(evidence);
+            while (names.find() && perCandidate < 3)
+                if (!COMMON_WORDS.contains(names.group()) && literals.add(names.group())) perCandidate++;
+        }
+        var result = new ArrayList<Map<String, Object>>();
+        for (String literal : literals)
+            result.add(Map.of("kind", "search", "literal", literal, "question",
+                    "Where is " + literal + " defined or used?", "origin", "application"));
+        return result;
+    }
 
     /** Adds operations found by verified excerpts; returns false when any needed part is missing. */
     private boolean addContractExcerpts(String contract, CharSequence hints, List<Object> operations,

@@ -24,6 +24,11 @@ public interface ChangeSource extends AutoCloseable {
         throw new java.io.IOException("Pinned line search is unavailable");
     }
 
+    default com.prreview.domain.model.PinnedTreeMatches searchTreeAtCommit(
+            String sha, java.util.List<String> literals) throws Exception {
+        throw new java.io.IOException("Pinned tree search is unavailable");
+    }
+
     boolean isCurrent(ChangeSnapshot snapshot) throws Exception;
 
     @Override

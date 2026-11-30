@@ -41,13 +41,19 @@ public final class ReviewReplay {
         var env = new LinkedHashMap<>(System.getenv());
         if ("true".equals(env.get("EXTERNAL_INFERENCE_ENABLED")))
             throw new SecurityException("Replay is restricted to local inference");
-        var service = new ReviewService(env, "github", snapshot.repository(), null,
+        // A frozen report replays recorded primary proposals so later stages are compared on identical candidates.
+        var frozen = env.get("REPLAY_FROZEN_REPORT") == null ? null
+                : frozenPrimary(Path.of(env.get("REPLAY_FROZEN_REPORT")));
+        var service = new ReviewService(env, "github", snapshot.repository(), frozen,
                 new ConcurrencyGate(1, 8, Duration.ofMinutes(30)));
         var report = service.review(source);
         report.put("replay", Map.of("fixture", args[0], "files", snapshot.files().size(),
                 "primaryModel", env.getOrDefault("OLLAMA_MODEL", "gpt-oss:20b"),
                 "primaryThink", env.getOrDefault("OLLAMA_THINK", "medium"),
-                "verifierModel", env.getOrDefault("VERIFIER_MODEL", "qwen3:14b")));
+                "verifierModel", env.getOrDefault("VERIFIER_MODEL", "qwen3:14b"),
+                "frozenPrimary", frozen != null,
+                "investigation", env.getOrDefault("REVIEW_INVESTIGATION", "true"),
+                "publicationGate", env.getOrDefault("REVIEW_PUBLICATION_GATE", "agreement")));
         Files.createDirectories(Path.of(args[1]).toAbsolutePath().getParent());
         Files.writeString(Path.of(args[1]), Json.write(report));
         var coverage = Json.list(Json.object(Json.write(report)).get("coverage"));
@@ -58,6 +64,41 @@ public final class ReviewReplay {
                 "findings", Json.list(Json.object(Json.write(report)).get("findings")).size())));
         // ReviewService keeps a non-daemon inference executor for long-running workers.
         System.exit(0);
+    }
+
+    /** Returns each recorded primary proposal once per distinct review input, in recorded order per file. */
+    static com.prreview.domain.port.ReviewModel frozenPrimary(Path reportFile) throws IOException {
+        var report = Json.object(Files.readString(reportFile));
+        var recorded = new java.util.HashMap<String, java.util.ArrayDeque<List<Object>>>();
+        for (Object value : Json.list(Json.map(report.get("verification")).get("batches"))) {
+            var batch = Json.map(value);
+            var files = Json.list(batch.get("files"));
+            if (files.size() != 1) throw new IllegalArgumentException("Frozen replay requires one file per batch");
+            recorded.computeIfAbsent(String.valueOf(files.getFirst()), ignored -> new java.util.ArrayDeque<>())
+                    .add(Json.list(batch.getOrDefault("primaryFindings", List.of())));
+        }
+        var assigned = new java.util.HashMap<String, String>();
+        String name = "frozen:" + report.get("model");
+        return new com.prreview.domain.port.ReviewModel() {
+            @Override
+            public String name() {
+                return name;
+            }
+
+            @Override
+            public com.prreview.domain.model.ModelGeneration generate(
+                    String system, String input, Map<String, Object> schema) throws Exception {
+                String output = assigned.get(input);
+                if (output == null) {
+                    var files = Json.list(Json.object(input).get("files"));
+                    var queue = recorded.get(Json.text(Json.map(files.getFirst()), "path"));
+                    output = Json.write(Map.of("summary", "Recorded primary proposal",
+                            "findings", queue == null || queue.isEmpty() ? List.of() : queue.poll()));
+                    assigned.put(input, output);
+                }
+                return new com.prreview.domain.model.ModelGeneration(output, 0, 0, 0);
+            }
+        };
     }
 
     static final class FixtureChangeSource implements ChangeSource {
@@ -98,8 +139,13 @@ public final class ReviewReplay {
             String side = snapshot.headSha().equals(sha) ? "head" : snapshot.baseSha().equals(sha) ? "base" : null;
             if (side == null) throw new IllegalArgumentException("File reads require a pinned base or head SHA");
             var file = root.resolve(side).resolve(path).normalize();
-            if (!file.startsWith(root.resolve(side)) || !Files.isRegularFile(file))
+            if (!file.startsWith(root.resolve(side)))
                 throw new IOException("File is unavailable at the pinned SHA");
+            // tree/ holds the unchanged files of the pinned head; head/ holds the changed ones.
+            var unchanged = root.resolve("tree").resolve(path).normalize();
+            if (!Files.isRegularFile(file) && side.equals("head") && unchanged.startsWith(root.resolve("tree")))
+                file = unchanged;
+            if (!Files.isRegularFile(file)) throw new IOException("File is unavailable at the pinned SHA");
             return Files.readAllBytes(file);
         }
 
@@ -171,6 +217,42 @@ public final class ReviewReplay {
             }
             return new PinnedLineMatches(sha, path, blob(sha, path), List.copyOf(literals), List.copyOf(matches),
                     truncated).checked(sha, path, literals);
+        }
+
+        private java.util.SortedMap<String, List<String>> treeIndex;
+
+        @Override
+        public com.prreview.domain.model.PinnedTreeMatches searchTreeAtCommit(String sha, List<String> literals)
+                throws Exception {
+            if (!snapshot.headSha().equals(sha))
+                throw new IllegalArgumentException("Tree search requires the pinned head");
+            if (treeIndex == null) {
+                var index = new java.util.TreeMap<String, List<String>>();
+                for (String side : List.of("tree", "head")) {
+                    var base = root.resolve(side);
+                    if (!Files.isDirectory(base)) continue;
+                    try (var walk = Files.walk(base)) {
+                        for (var file : walk.filter(Files::isRegularFile).toList()) {
+                            String path = base.relativize(file).toString().replace('\\', '/');
+                            if (Files.size(file) > 128_000
+                                    || !com.prreview.domain.model.PinnedTreeMatches.searchable(path)) continue;
+                            String text;
+                            try {
+                                text = Files.readString(file);
+                            } catch (java.nio.charset.MalformedInputException binary) {
+                                continue;
+                            }
+                            if (text.indexOf('\0') >= 0) continue;
+                            var lines = new ArrayList<String>();
+                            for (String line : text.split("\n", -1))
+                                lines.add(line.endsWith("\r") ? line.substring(0, line.length() - 1) : line);
+                            index.put(path, List.copyOf(lines));
+                        }
+                    }
+                }
+                treeIndex = index;
+            }
+            return com.prreview.domain.model.PinnedTreeMatches.search(sha, literals, treeIndex, true);
         }
 
         @Override

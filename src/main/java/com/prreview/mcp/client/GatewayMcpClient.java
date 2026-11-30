@@ -229,12 +229,9 @@ public final class GatewayMcpClient implements ChangeSource {
         return proof.checked(sha, path, line, originalLine);
     }
 
-    @Override
-    public com.prreview.domain.model.PinnedLineMatches findLinesAtCommit(
-            String sha, String path, java.util.List<String> literals) throws Exception {
+    private McpSyncClient search() throws IOException {
         if (!platform.equals("github") || searchUnavailable)
-            throw new IOException("Pinned line search unavailable");
-        com.prreview.domain.model.PinnedLineMatches.validateLiterals(literals);
+            throw new IOException("Pinned search unavailable");
         if (searchClient == null) {
             var transport = HttpClientStreamableHttpTransport.builder(endpoint.toString())
                     .endpoint("/mcp-v4")
@@ -247,31 +244,56 @@ public final class GatewayMcpClient implements ChangeSource {
                 if (!"review-mcp-gateway".equals(profile.serverInfo().name())
                         || !"0.6.0".equals(profile.serverInfo().version())
                         || !"2025-11-25".equals(profile.protocolVersion()))
-                    throw new IOException("Unknown line search profile");
-                var tools = candidate.listTools().tools().stream()
-                        .filter(t -> t.name().equals("github.find_lines")).toList();
-                if (tools.size() != 1 || !tools.getFirst().inputSchema().equals(
-                        com.prreview.mcpgateway.config.ReviewToolCatalog.schemas(Set.of("github"), true, true, true)
-                                .get("github.find_lines")))
-                    throw new IOException("Unknown line search catalog");
+                    throw new IOException("Unknown search profile");
+                var expected = com.prreview.mcpgateway.config.ReviewToolCatalog.schemas(
+                        Set.of("github"), true, true, true);
+                for (String name : java.util.List.of("github.find_lines", "github.search_tree")) {
+                    var tools = candidate.listTools().tools().stream()
+                            .filter(t -> t.name().equals(name)).toList();
+                    if (tools.size() != 1 || !tools.getFirst().inputSchema().equals(expected.get(name)))
+                        throw new IOException("Unknown search catalog");
+                }
                 searchClient = candidate;
             } catch (Exception error) {
                 searchUnavailable = true;
                 candidate.closeGracefully();
-                throw new IOException("Pinned line search unavailable", error);
+                throw new IOException("Pinned search unavailable", error);
             }
         }
+        return searchClient;
+    }
+
+    @Override
+    public com.prreview.domain.model.PinnedLineMatches findLinesAtCommit(
+            String sha, String path, java.util.List<String> literals) throws Exception {
+        com.prreview.domain.model.PinnedLineMatches.validateLiterals(literals);
         var args = scope(true);
         args.put("sha", sha);
         args.put("path", path);
         args.put("literals", literals);
-        var response = searchClient.callTool(McpSchema.CallToolRequest.builder("github.find_lines")
+        var response = search().callTool(McpSchema.CallToolRequest.builder("github.find_lines")
                 .arguments(args).build());
         if (Boolean.TRUE.equals(response.isError()) || response.structuredContent() == null)
             throw new IOException("Pinned line search failed");
         com.prreview.domain.model.PinnedLineMatches matches = Json.read(
                 Json.write(response.structuredContent()), new TypeRef<>() {});
         return matches.checked(sha, path, literals);
+    }
+
+    @Override
+    public com.prreview.domain.model.PinnedTreeMatches searchTreeAtCommit(
+            String sha, java.util.List<String> literals) throws Exception {
+        com.prreview.domain.model.PinnedLineMatches.validateLiterals(literals);
+        var args = scope(true);
+        args.put("sha", sha);
+        args.put("literals", literals);
+        var response = search().callTool(McpSchema.CallToolRequest.builder("github.search_tree")
+                .arguments(args).build());
+        if (Boolean.TRUE.equals(response.isError()) || response.structuredContent() == null)
+            throw new IOException("Pinned tree search failed");
+        com.prreview.domain.model.PinnedTreeMatches matches = Json.read(
+                Json.write(response.structuredContent()), new TypeRef<>() {});
+        return matches.checked(sha, literals);
     }
 
     @Override

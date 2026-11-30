@@ -110,7 +110,7 @@ public final class StdioMcpClient implements ChangeSource {
                     Set.of("get_change_snapshot", "get_file_at_commit", "get_change_state"));
             if (excerpts) expected.add("get_file_excerpt");
             if (uniqueLine) expected.add("check_unique_line");
-            if (lineSearch) expected.add("find_lines");
+            if (lineSearch) expected.addAll(Set.of("find_lines", "search_tree"));
             if (!names.equals(expected)) {
                 throw new IllegalStateException("Unexpected MCP catalog");
             }
@@ -162,6 +162,14 @@ public final class StdioMcpClient implements ChangeSource {
         com.prreview.domain.model.PinnedLineMatches result = Json.read(Json.write(call("find_lines",
                 Map.of("sha", sha, "path", path, "literals", literals))), new TypeRef<>() {});
         return result.checked(sha, path, literals);
+    }
+
+    @Override
+    public com.prreview.domain.model.PinnedTreeMatches searchTreeAtCommit(
+            String sha, java.util.List<String> literals) throws Exception {
+        com.prreview.domain.model.PinnedTreeMatches result = Json.read(Json.write(call("search_tree",
+                Map.of("sha", sha, "literals", literals))), new TypeRef<>() {});
+        return result.checked(sha, literals);
     }
 
     @Override

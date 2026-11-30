@@ -216,7 +216,7 @@ public class ReviewServiceTest {
         try {
             var env = Map.of("OLLAMA_BASE_URL", "http://127.0.0.1:" + server.getAddress().getPort() + "/",
                     "REVIEW_MODE", "verified", "VERIFIER_MODEL", "verifier-model", "VERIFIER_THINK", "true",
-                    "REVIEW_TIMEOUT_SECONDS", "5");
+                    "REVIEW_INVESTIGATION", "false", "REVIEW_TIMEOUT_SECONDS", "5");
             try (var session = new ReviewService(env, "github", "owner/repo")) {
                 var report = session.review(source());
                 assertEquals(2, thinking.size());

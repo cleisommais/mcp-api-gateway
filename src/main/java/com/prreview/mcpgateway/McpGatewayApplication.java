@@ -181,21 +181,22 @@ public final class McpGatewayApplication implements AutoCloseable {
                 HttpServletStreamableServerTransportProvider.builder().mcpEndpoint("/mcp-v4").build();
         var toolsV4 = new java.util.ArrayList<>(toolsV3);
         if (config.servers().stream().anyMatch(registration -> registration.platform().equals("github"))) {
-            var schema = ReviewToolCatalog.schemas(java.util.Set.of("github"), true, true, true)
-                    .get("github.find_lines");
-            toolsV4.add(McpServerFeatures.SyncToolSpecification.builder()
-                    .tool(McpSchema.Tool.builder("github.find_lines", schema)
-                            .description("Scoped read-only review operation: github.find_lines").build())
-                    .callHandler((exchange, request) -> {
-                        try {
-                            var result = service.invoke(config.principal(), request.name(), request.arguments());
-                            return McpSchema.CallToolResult.builder().structuredContent(result)
-                                    .addTextContent(Json.write(result)).isError(false).build();
-                        } catch (Exception error) {
-                            return McpSchema.CallToolResult.builder().isError(true)
-                                    .addTextContent("Downstream operation failed; inspect gateway audit").build();
-                        }
-                    }).build());
+            for (String name : java.util.List.of("github.find_lines", "github.search_tree")) {
+                var schema = ReviewToolCatalog.schemas(java.util.Set.of("github"), true, true, true).get(name);
+                toolsV4.add(McpServerFeatures.SyncToolSpecification.builder()
+                        .tool(McpSchema.Tool.builder(name, schema)
+                                .description("Scoped read-only review operation: " + name).build())
+                        .callHandler((exchange, request) -> {
+                            try {
+                                var result = service.invoke(config.principal(), request.name(), request.arguments());
+                                return McpSchema.CallToolResult.builder().structuredContent(result)
+                                        .addTextContent(Json.write(result)).isError(false).build();
+                            } catch (Exception error) {
+                                return McpSchema.CallToolResult.builder().isError(true)
+                                        .addTextContent("Downstream operation failed; inspect gateway audit").build();
+                            }
+                        }).build());
+            }
         }
         serverV4 = McpServer.sync(transportV4).serverInfo("review-mcp-gateway", "0.6.0")
                 .capabilities(McpSchema.ServerCapabilities.builder().tools(false).build())

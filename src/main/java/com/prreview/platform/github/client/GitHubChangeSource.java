@@ -216,6 +216,66 @@ public final class GitHubChangeSource {
                 List.copyOf(matches), truncated[0]).checked(sha, path, literals);
     }
 
+    private java.util.SortedMap<String, List<String>> treeIndex;
+    private boolean treeComplete;
+
+    /** Searches text blobs of the pinned head tree; every indexed blob is size and SHA-1 verified. */
+    public com.prreview.domain.model.PinnedTreeMatches searchTreeAtCommit(String sha, List<String> literals)
+            throws Exception {
+        com.prreview.domain.model.PinnedLineMatches.validateLiterals(literals);
+        if (pinned == null || !pinned.headSha().equals(sha))
+            throw new IllegalArgumentException("Tree search requires the pinned head");
+        if (treeIndex == null) loadTreeIndex(sha);
+        return com.prreview.domain.model.PinnedTreeMatches.search(sha, literals, treeIndex, treeComplete);
+    }
+
+    private void loadTreeIndex(String sha) throws Exception {
+        var tree = Json.map(get("repos/" + pinned.headRepository() + "/git/trees/" + sha + "?recursive=1"));
+        boolean complete = !Boolean.TRUE.equals(tree.get("truncated"));
+        var index = new java.util.TreeMap<String, List<String>>();
+        long total = 0;
+        for (Object value : Json.list(tree.get("tree"))) {
+            var entry = Json.map(value);
+            if (!"blob".equals(entry.get("type")) || !(entry.get("path") instanceof String path)
+                    || !(entry.get("sha") instanceof String blob) || !blob.matches("[a-f0-9]{40}")
+                    || !(entry.get("size") instanceof Integer || entry.get("size") instanceof Long))
+                continue;
+            long size = ((Number) entry.get("size")).longValue();
+            // Binary assets and files above the read limit are outside the search scope by policy.
+            if (size > 128_000 || !com.prreview.domain.model.PinnedTreeMatches.searchable(path)) continue;
+            if (index.size() >= 600 || total + size > 16_000_000) {
+                complete = false;
+                break;
+            }
+            try {
+                var data = Json.map(get("repos/" + pinned.headRepository() + "/git/blobs/" + blob));
+                if (!"base64".equals(data.get("encoding"))) throw new IOException("Unexpected blob encoding");
+                byte[] content = Base64.getMimeDecoder().decode(Json.text(data, "content"));
+                var digest = java.security.MessageDigest.getInstance("SHA-1");
+                digest.update(("blob " + content.length + "\0").getBytes(StandardCharsets.US_ASCII));
+                if (content.length != size
+                        || !java.util.HexFormat.of().formatHex(digest.digest(content)).equals(blob))
+                    throw new IOException("Pinned blob integrity mismatch");
+                String text = StandardCharsets.UTF_8.newDecoder()
+                        .onMalformedInput(java.nio.charset.CodingErrorAction.REPORT)
+                        .onUnmappableCharacter(java.nio.charset.CodingErrorAction.REPORT)
+                        .decode(java.nio.ByteBuffer.wrap(content)).toString();
+                if (text.indexOf('\0') >= 0) continue;
+                var lines = new ArrayList<String>();
+                for (String line : text.split("\n", -1))
+                    lines.add(line.endsWith("\r") ? line.substring(0, line.length() - 1) : line);
+                index.put(path, List.copyOf(lines));
+                total += size;
+            } catch (java.nio.charset.CharacterCodingException binary) {
+                // Not text; outside the search scope.
+            } catch (Exception unavailable) {
+                complete = false;
+            }
+        }
+        treeIndex = java.util.Collections.unmodifiableSortedMap(index);
+        treeComplete = complete;
+    }
+
     @FunctionalInterface
     private interface BlobLineConsumer {
         void accept(int number, String text);

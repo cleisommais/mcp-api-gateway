@@ -97,7 +97,7 @@ class CandidateExcerptVerifierTest {
     @Test
     void retainsUnclassifiedAbsenceClaimsButVerifiesPositiveDuplicateLocations() throws Exception {
         var ambiguous = run("other", List.of());
-        assertEquals("partial", ambiguous.get("status"));
+        assertEquals("complete", ambiguous.get("status"));
         assertTrue(Json.list(ambiguous.get("findings")).isEmpty());
         var batch = Json.map(Json.list(Json.map(ambiguous.get("verification")).get("batches")).getFirst());
         assertEquals("partial-excerpt-insufficient",
@@ -110,10 +110,10 @@ class CandidateExcerptVerifierTest {
         assertEquals(1, Json.list(positive.get("findings")).size());
         var invalid = run("multiple_occurrences", List.of(locations.getFirst(),
                 Map.of("file", "A.java", "line", 2, "column", 1, "text", "invented")));
-        assertEquals("partial", invalid.get("status"));
+        assertEquals("complete", invalid.get("status"));
         assertTrue(Json.list(invalid.get("findings")).isEmpty());
         var changed = run("multiple_occurrences", locations, true);
-        assertEquals("partial", changed.get("status"));
+        assertEquals("complete", changed.get("status"));
         assertTrue(Json.list(changed.get("findings")).isEmpty());
     }
 

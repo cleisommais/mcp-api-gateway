@@ -74,6 +74,15 @@ public final class GitHubMcpServer {
                         return api.findLinesAtCommit(Json.text(arguments, "sha"), Json.text(arguments, "path"),
                                 com.prreview.domain.model.PinnedLineMatches.literals(arguments.get("literals")));
                     }));
+            tools.add(tool("search_tree",
+                    com.prreview.mcpgateway.config.ReviewToolCatalog.TREE_SEARCH_DESCRIPTION,
+                    com.prreview.mcpgateway.config.ReviewToolCatalog.TREE_SEARCH,
+                    arguments -> {
+                        if (!arguments.keySet().equals(java.util.Set.of("sha", "literals")))
+                            throw new IllegalArgumentException("Invalid tree search arguments");
+                        return api.searchTreeAtCommit(Json.text(arguments, "sha"),
+                                com.prreview.domain.model.PinnedLineMatches.literals(arguments.get("literals")));
+                    }));
         }
         tools.addAll(List.of(
                 tool("get_change_snapshot",
