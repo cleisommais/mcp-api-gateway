@@ -539,14 +539,16 @@ Explain concrete evidence. Do not invent requirements or add findings. Return on
                         eligible = contextReader != null
                                 && contextReader.verifyOccurrences(
                                         Json.map(candidates.get(index)), occurrences, verificationPayload);
-                    else if (eligible) eligible = occurrences.isEmpty();
+                    // Occurrences are proof only for duplication claims; elsewhere they stand in for missing runtime evidence.
                     if (!eligible && evidenceStatus.equals("verified"))
                         evidenceStatus = "multiple-occurrence-evidence-unverified";
+                    List<?> runtimeProof = runtimeEvidence.isEmpty() && !type.equals("multiple_occurrences")
+                            ? occurrences : runtimeEvidence;
                     if (eligible && nature.equals("runtime"))
                         eligible = !Json.text(causal, "trigger").isBlank()
                                 && !Json.text(causal, "executionPath").isBlank()
                                 && !Json.text(causal, "effect").isBlank() && contextReader != null
-                                && contextReader.verifyRuntimeEvidence(runtimeEvidence, verificationPayload);
+                                && contextReader.verifyRuntimeEvidence(runtimeProof, verificationPayload);
                     else if (eligible) eligible = runtimeEvidence.isEmpty();
                     if (!eligible && evidenceStatus.equals("verified"))
                         evidenceStatus = "runtime-evidence-unverified";
@@ -660,6 +662,8 @@ Explain concrete evidence. Do not invent requirements or add findings. Return on
             record.put("failure", error.getClass().getSimpleName());
             if (error instanceof CandidateContext.ContextBudgetExceeded)
                 record.put("failureDetail", "context-budget-exceeded; original context preserved");
+            if (error instanceof IllegalArgumentException && error.getMessage() != null && error.getMessage().length() <= 200)
+                record.putIfAbsent("failureDetail", "Verifier response could not be validated: " + error.getMessage());
             record.putIfAbsent("failureDetail", "Verifier response or pinned context could not be validated.");
             var withheld = new LinkedHashMap<>(output);
             withheld.put("findings", List.of());

@@ -588,17 +588,20 @@ public class CandidateVerifierTest {
 
     @Test
     void malformedMissingOrExtraDecisionsCannotApproveAReview() throws Exception {
-        for (String result :
-                List.of(
-                        "{}",
-                        "{\"decisions\":[]}",
-                        "{\"decisions\":[{\"index\":0,\"verdict\":\"supported\",\"reason\":\"ok\",\"extra\":true}]}")) {
+        var expected = List.of("Invalid verifier root", "Missing verifier decisions", "Invalid verifier decision");
+        var results = List.of(
+                "{}",
+                "{\"decisions\":[]}",
+                "{\"decisions\":[{\"index\":0,\"verdict\":\"supported\",\"reason\":\"ok\",\"extra\":true}]}");
+        for (int i = 0; i < results.size(); i++) {
             var report =
                     run(
                             new CandidateVerifier(
-                                    model(primary(List.of(finding))), model(result), 3096));
+                                    model(primary(List.of(finding))), model(results.get(i)), 3096));
             assertEquals("partial", report.get("status"));
             assertEquals(0, Json.list(report.get("findings")).size());
+            var batch = Json.map(Json.list(Json.map(report.get("verification")).get("batches")).getFirst());
+            assertEquals("Verifier response could not be validated: " + expected.get(i), batch.get("failureDetail"));
         }
     }
 
@@ -800,6 +803,35 @@ public class CandidateVerifierTest {
                 List.of(), evidence, "A call reaches broken() and returns a wrong result.", 4000);
         assertEquals("complete", supported.get("status"));
         assertEquals(1, Json.list(supported.get("findings")).size());
+        var echoedOccurrence = checkStructured("broken();", "broken();", "runtime", "runtime",
+                evidence, evidence, "A call reaches broken() and returns a wrong result.", 4000);
+        assertEquals(1, Json.list(echoedOccurrence.get("findings")).size());
+        var occurrenceAsProof = checkStructured("broken();", "broken();", "runtime", "runtime",
+                evidence, List.of(), "A call reaches broken() and returns a wrong result.", 4000);
+        assertEquals(1, Json.list(occurrenceAsProof.get("findings")).size());
+    }
+
+    @Test
+    void runtimeEvidenceWithWrongCoordinatesIsRepairedOnlyToOneVisiblePinnedLine() throws Exception {
+        String causal = "A call reaches broken() and returns a wrong result.";
+        var wrongColumn = checkStructured("broken();\n  other(value);", "broken();", "runtime", "runtime",
+                List.of(), List.of(location(2, 1, "other(value);")), causal, 4000);
+        assertEquals(1, Json.list(wrongColumn.get("findings")).size());
+        var wrongLine = checkStructured("broken();\nother(value);", "broken();", "runtime", "runtime",
+                List.of(), List.of(location(9, 1, "other(value);")), causal, 4000);
+        assertEquals(1, Json.list(wrongLine.get("findings")).size());
+        for (var report : List.of(
+                checkStructured("broken();\nduplicate();\nduplicate();", "broken();", "runtime", "runtime",
+                        List.of(), List.of(location(9, 1, "duplicate();")), causal, 4000),
+                checkStructured("broken();\nother();", "broken();", "runtime", "runtime",
+                        List.of(), List.of(location(9, 1, "invented(value);")), causal, 4000),
+                checkStructured("broken();\nok();", "broken();", "runtime", "runtime",
+                        List.of(), List.of(location(9, 1, "ok();")), causal, 4000))) {
+            assertTrue(Json.list(report.get("findings")).isEmpty());
+            var batch = Json.map(Json.list(Json.map(report.get("verification")).get("batches")).getFirst());
+            assertEquals("runtime-evidence-unverified",
+                    Json.map(Json.list(batch.get("evidenceChecks")).getFirst()).get("status"));
+        }
     }
 
     @Test

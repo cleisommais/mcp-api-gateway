@@ -363,8 +363,38 @@ final class CandidateContext {
 
     boolean verifyRuntimeEvidence(List<?> evidence, Map<String, Object> payload) throws Exception {
         if (evidence.isEmpty() || evidence.size() > 2) return false;
-        for (Object value : evidence) if (location(value, payload) == null) return false;
+        for (Object value : evidence) if (runtimeLocation(value, payload) == null) return false;
         return true;
+    }
+
+    /**
+     * Models misstate columns and line numbers; a quotation is still proof when its trimmed text sits on the
+     * cited pinned line, or on exactly one line of that pinned file, and that line was visible to the verifier.
+     */
+    private Location runtimeLocation(Object value, Map<String, Object> payload) throws Exception {
+        var cited = location(value, payload, true);
+        if (cited != null || !(value instanceof Map<?, ?>)) return cited;
+        var location = Json.map(value);
+        if (!(location.get("file") instanceof String path) || !(location.get("text") instanceof String text)
+                || text.strip().length() < 8 || text.indexOf('\n') >= 0 || text.indexOf('\r') >= 0) return null;
+        String needle = text.strip();
+        var heads = Json.map(payload.getOrDefault("pinnedHeadContext", Map.of()));
+        var related = Json.map(payload.getOrDefault("pinnedRelatedContext", Map.of()));
+        var found = new ArrayList<Integer>();
+        if ((heads.containsKey(path) || related.containsKey(path)) && !excerptPaths.contains(path)) {
+            String[] lines = read(path).split("\n", -1);
+            for (int number = 1; number <= lines.length; number++)
+                if (lines[number - 1].contains(needle)) found.add(number);
+        } else {
+            var known = new TreeMap<Integer, String>(investigationLines.getOrDefault(path, Map.of()));
+            known.putAll(contractLines.getOrDefault(path, new TreeMap<>()));
+            known.forEach((number, line) -> { if (line.contains(needle)) found.add(number); });
+        }
+        if (found.size() != 1) return null;
+        var repaired = new LinkedHashMap<String, Object>(location);
+        repaired.put("line", found.getFirst());
+        repaired.put("column", 1);
+        return location(repaired, payload, true);
     }
 
     private record Location(String path, int line, int column, String text, String fullLine) {}
