@@ -46,6 +46,8 @@ public final class ReviewReplay {
                 : frozenPrimary(Path.of(env.get("REPLAY_FROZEN_REPORT")));
         var service = new ReviewService(env, "github", snapshot.repository(), frozen,
                 new ConcurrencyGate(1, 8, Duration.ofMinutes(30)));
+        String lookups = env.get("REPLAY_FROZEN_LOOKUPS");
+        if (lookups != null) service.replayDiscoveryPlans(recordedPlans(Path.of(lookups)));
         var report = service.review(source);
         report.put("replay", Map.of("fixture", args[0], "files", snapshot.files().size(),
                 "primaryModel", env.getOrDefault("OLLAMA_MODEL", "gpt-oss:20b"),
@@ -54,6 +56,7 @@ public final class ReviewReplay {
                 "frozenPrimary", frozen != null,
                 "investigation", env.getOrDefault("REVIEW_INVESTIGATION", "true"),
                 "discoveryPass", env.getOrDefault("REVIEW_DISCOVERY_PASS", "false"),
+                "frozenLookups", lookups != null,
                 "publicationGate", env.getOrDefault("REVIEW_PUBLICATION_GATE", "agreement")));
         Files.createDirectories(Path.of(args[1]).toAbsolutePath().getParent());
         Files.writeString(Path.of(args[1]), Json.write(report));
@@ -65,6 +68,21 @@ public final class ReviewReplay {
                 "findings", Json.list(Json.object(Json.write(report)).get("findings")).size())));
         // ReviewService keeps a non-daemon inference executor for long-running workers.
         System.exit(0);
+    }
+
+    /** Lookup plans recorded by an earlier discovery report, keyed by the batch's comma-joined paths. */
+    static Map<String, List<Object>> recordedPlans(Path reportFile) throws IOException {
+        var plans = new java.util.HashMap<String, List<Object>>();
+        var pass = Json.map(Json.object(Files.readString(reportFile)).get("discoveryPass"));
+        for (Object value : Json.list(pass.get("batches"))) {
+            var batch = Json.map(value);
+            if (!(batch.get("plannedRequests") instanceof List<?> requests)) continue;
+            var paths = Json.list(batch.get("files")).stream().map(String::valueOf).toList();
+            if (plans.put(String.join(",", paths), List.copyOf(requests)) != null)
+                throw new IllegalArgumentException("Recorded lookup plans must be unique per batch");
+        }
+        if (plans.isEmpty()) throw new IllegalArgumentException("The report has no recorded lookup plan");
+        return plans;
     }
 
     /** Returns each recorded primary proposal once per distinct review input, in recorded order per file. */

@@ -38,15 +38,30 @@ Do not invent requirements or infer bugs from absence in a partial excerpt.
 Return the original review schema, including the claim classifications requested above.
 """;
     private final ReviewModel primary, discovery;
+    private final boolean propose;
     private final List<Map<String, Object>> batches = new ArrayList<>();
+    private Map<String, List<Object>> recordedPlans;
     private CandidateContext contextReader;
     private List<Map<String, Object>> lastHandoff = List.of();
     private boolean incomplete;
 
     DiscoveryReviewer(ReviewModel primary, ReviewModel discovery) {
+        this(primary, discovery, true);
+    }
+
+    /** With {@code propose=false} only the lookups run and are handed to the verifier; no new candidates. */
+    DiscoveryReviewer(ReviewModel primary, ReviewModel discovery, boolean propose) {
         this.primary = primary;
         this.discovery = discovery;
+        this.propose = propose;
     }
+
+    /** Replays recorded lookup plans (keyed by the batch's comma-joined paths) instead of planning. */
+    void useRecordedPlans(Map<String, List<Object>> plans) {
+        recordedPlans = Map.copyOf(plans);
+    }
+
+    boolean proposes() { return propose; }
 
     void setSource(CandidateContext contextReader) {
         this.contextReader = contextReader;
@@ -84,17 +99,32 @@ Return the original review schema, including the claim classifications requested
             change.put("existingFindings", output.get("findings"));
             String input = contextReader.input(Json.write(change), anchors,
                     INPUT_BYTES - CandidateVerifier.INVESTIGATION_RESERVE, anchors, fits);
-            var planned = discovery.generate(PLAN, input, CandidateVerifier.INVESTIGATION_SCHEMA);
-            var plan = Json.object(planned.content());
-            if (!plan.keySet().equals(java.util.Set.of("requests"))
-                    || Json.list(plan.get("requests")).size() > 6)
-                throw new IllegalArgumentException("Invalid discovery lookup plan");
-            input = contextReader.withInvestigation(input, Json.list(plan.get("requests")),
-                    anchors, INPUT_BYTES, fits);
+            ModelGeneration planned;
+            List<Object> requests;
+            if (recordedPlans != null) {
+                requests = recordedPlans.get(String.join(",", paths));
+                if (requests == null) throw new IllegalStateException("No recorded lookup plan for this batch");
+                planned = new ModelGeneration("{}", 0, 0, 0);
+                record.put("planSource", "recorded");
+            } else {
+                planned = discovery.generate(PLAN, input, CandidateVerifier.INVESTIGATION_SCHEMA);
+                var plan = Json.object(planned.content());
+                if (!plan.keySet().equals(java.util.Set.of("requests")))
+                    throw new IllegalArgumentException("Invalid discovery lookup plan");
+                requests = Json.list(plan.get("requests"));
+            }
+            if (requests.size() > 6) throw new IllegalArgumentException("Invalid discovery lookup plan");
+            record.put("plannedRequests", requests);
+            input = contextReader.withInvestigation(input, requests, anchors, INPUT_BYTES, fits);
             if (input.getBytes(StandardCharsets.UTF_8).length > INPUT_BYTES || !fits.test(input))
                 throw new CandidateContext.ContextBudgetExceeded();
             record.put("investigation", contextReader.investigationLog());
             lastHandoff = handoff(contextReader.investigationLog());
+            if (!propose) {
+                record.put("status", "context-only");
+                return new ModelGeneration(first.content(), first.durationMillis() + planned.durationMillis(),
+                        first.promptTokens() + planned.promptTokens(), first.outputTokens() + planned.outputTokens());
+            }
             var second = discovery.generate(system + REVIEW, input, schema);
             var added = Json.object(second.content());
             ReviewEngine.validateRoot(added);

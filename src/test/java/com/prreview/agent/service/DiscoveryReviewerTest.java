@@ -78,6 +78,35 @@ class DiscoveryReviewerTest {
         assertTrue(report.get("discoveryPass").toString().contains("included"));
     }
 
+    @Test void contextOnlyModeHandsOffLookupsWithoutNewCandidatesAndRecordedPlansSkipPlanning() throws Exception {
+        var first = finding(1, "broken();");
+        var calls = new AtomicInteger();
+        var live = new DiscoveryReviewer(model((system, input) -> output(List.of(first))),
+                model((system, input) -> {
+                    calls.incrementAndGet();
+                    return new ModelGeneration(Json.write(Map.of("requests", List.of(Map.of(
+                            "kind", "search", "literal", "release", "question", "What do callers require?")))),
+                            1, 2, 3);
+                }), false);
+        live.setSource(context());
+        var generated = live.generate("review", INPUT, ReviewEngine.SCHEMA);
+        assertEquals(1, calls.get());
+        assertEquals(List.of(first), Json.list(Json.object(generated.content()).get("findings")));
+        var report = new java.util.LinkedHashMap<String, Object>();
+        live.annotate(report);
+        var batch = Json.map(Json.list(Json.map(report.get("discoveryPass")).get("batches")).getFirst());
+        assertEquals("context-only", batch.get("status"));
+
+        var replayed = new DiscoveryReviewer(model((system, input) -> output(List.of(first))),
+                model((system, input) -> { throw new AssertionError("A recorded plan must not call the model"); }),
+                false);
+        replayed.setSource(context());
+        replayed.useRecordedPlans(Map.of("A.java", Json.list(batch.get("plannedRequests"))));
+        replayed.generate("review", INPUT, ReviewEngine.SCHEMA);
+        assertEquals(live.handoff(), replayed.handoff());
+        assertTrue(live.handoff().toString().contains("release"));
+    }
+
     @Test void cleanControlsRemainEmptyAndMissingContextCannotSilentlySkipDiscovery() throws Exception {
         var calls = new AtomicInteger();
         var reviewer = new DiscoveryReviewer(model((system, input) -> output(List.of())),

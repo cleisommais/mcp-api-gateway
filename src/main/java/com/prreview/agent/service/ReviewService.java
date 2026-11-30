@@ -110,13 +110,14 @@ public final class ReviewService implements AutoCloseable {
                                 ? create(false, true, true) : null);
         primary = cleanAuditor;
         String discovery = value("REVIEW_DISCOVERY_PASS", "false");
-        if (!List.of("true", "false").contains(discovery))
-            throw new IllegalArgumentException("REVIEW_DISCOVERY_PASS must be true or false");
-        if (discovery.equals("true")) {
+        if (!List.of("true", "false", "context").contains(discovery))
+            throw new IllegalArgumentException("REVIEW_DISCOVERY_PASS must be true, false or context");
+        if (!discovery.equals("false")) {
             // A frozen primary replays the recorded first pass, so only the additional investigation varies.
             if (!"github".equals(platform))
                 throw new IllegalArgumentException("Discovery requires a pinned GitHub source");
-            discoveryReviewer = new DiscoveryReviewer(primary, create(false, false, false, false, true));
+            discoveryReviewer = new DiscoveryReviewer(primary, create(false, false, false, false, true),
+                    discovery.equals("true"));
             primary = discoveryReviewer;
         } else discoveryReviewer = null;
         if (mode.equals("verified")) {
@@ -359,6 +360,12 @@ public final class ReviewService implements AutoCloseable {
                 }
             }
         };
+    }
+
+    /** Offline replays only: reuse recorded discovery lookup plans so compared runs see identical context. */
+    public void replayDiscoveryPlans(Map<String, List<Object>> plans) {
+        if (discoveryReviewer == null) throw new IllegalStateException("Discovery is disabled");
+        discoveryReviewer.useRecordedPlans(plans);
     }
 
     public Map<String, Object> review(ChangeSource source) throws Exception {
