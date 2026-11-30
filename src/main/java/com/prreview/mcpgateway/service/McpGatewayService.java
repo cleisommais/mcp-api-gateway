@@ -12,6 +12,7 @@ import com.prreview.platform.github.client.GitHubApiClient;
 
 import java.time.Instant;
 import java.util.HashMap;
+import java.util.List;
 import java.util.Map;
 import java.util.Set;
 import java.util.UUID;
@@ -71,7 +72,8 @@ public final class McpGatewayService implements AutoCloseable {
             var environment = backendEnvironment(registration, System.getenv());
             var source =
                     new StdioMcpClient(registration.platform(), repository, number, environment,
-                            registration.platform().equals("github"), registration.platform().equals("github"));
+                            registration.platform().equals("github"), registration.platform().equals("github"),
+                            registration.platform().equals("github"));
             return new Backend() {
                 @Override
                 public void verifyCatalog() {
@@ -83,7 +85,7 @@ public final class McpGatewayService implements AutoCloseable {
                         throw new SecurityException("Downstream version/protocol changed");
                     }
                     ReviewToolCatalog.validate(source.catalog(), registration.platform().equals("github"),
-                            registration.platform().equals("github"));
+                            registration.platform().equals("github"), registration.platform().equals("github"));
                 }
 
                 @Override
@@ -107,6 +109,12 @@ public final class McpGatewayService implements AutoCloseable {
                         String sha, String path, int line, int originalLine, String literal, String evidence)
                         throws Exception {
                     return source.uniqueLineAtCommit(sha, path, line, originalLine, literal, evidence);
+                }
+
+                @Override
+                public com.prreview.domain.model.PinnedLineMatches findLinesAtCommit(
+                        String sha, String path, List<String> literals) throws Exception {
+                    return source.findLinesAtCommit(sha, path, literals);
                 }
 
                 @Override
@@ -153,7 +161,7 @@ public final class McpGatewayService implements AutoCloseable {
         try {
             if (!config.principal().equals(principal))
                 throw new SecurityException("Unknown workload identity");
-            var schema = ReviewToolCatalog.schemas(Set.of("github", "gitlab", "bitbucket"), true, true).get(tool);
+            var schema = ReviewToolCatalog.schemas(Set.of("github", "gitlab", "bitbucket"), true, true, true).get(tool);
             if (schema == null) throw new SecurityException("Tool is not approved");
             if (!arguments.keySet().equals(Json.map(schema.get("properties")).keySet()))
                 throw new SecurityException("Unexpected or missing arguments");
@@ -268,6 +276,23 @@ public final class McpGatewayService implements AutoCloseable {
                                             sha, path, line, originalLine, literal, evidence);
                                     if (proof == null) throw new java.io.IOException("Missing line proof");
                                     yield proof.checked(sha, path, line, originalLine);
+                                }
+                                case "find_lines" -> {
+                                    String path = Json.text(arguments, "path");
+                                    validatePath(path);
+                                    if (job.snapshot().files().stream().noneMatch(f ->
+                                            f.path().equals(path) && !"removed".equals(f.status())))
+                                        throw new SecurityException("File outside pinned change");
+                                    List<String> literals;
+                                    try {
+                                        literals = com.prreview.domain.model.PinnedLineMatches.literals(
+                                                arguments.get("literals"));
+                                    } catch (IllegalArgumentException invalid) {
+                                        throw new SecurityException("Invalid line search request");
+                                    }
+                                    var matches = job.backend().findLinesAtCommit(sha, path, literals);
+                                    if (matches == null) throw new java.io.IOException("Missing line search");
+                                    yield matches.checked(sha, path, literals);
                                 }
                                 default -> throw new SecurityException("Tool is not approved");
                             };

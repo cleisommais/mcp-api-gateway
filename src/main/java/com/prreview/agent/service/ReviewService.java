@@ -204,6 +204,40 @@ public final class ReviewService implements AutoCloseable {
             delegate = remote;
         }
         var bounded = limited(delegate, role, provider);
+        if (verifier && provider.equals("ollama") && !Boolean.FALSE.equals(OllamaModelClient.parseThinking(
+                value("VERIFIER_THINK", "false")))) {
+            // Reasoning that exhausts the output budget gets exactly one non-reasoning attempt.
+            var plain = new OllamaModelClient(
+                    URI.create(value("OLLAMA_BASE_URL", "http://localhost:11435/")),
+                    value("VERIFIER_MODEL", "qwen3:14b"), 32768, Duration.ofSeconds(seconds),
+                    OllamaModelClient.parseThinking("false"), roleOutput);
+            providers.add(Map.of("role", "verifier-no-think-retry", "provider", provider, "metadata", plain.metadata()));
+            var reasoning = new JsonRetryModel(bounded, role, jsonRetries);
+            var fallback = new JsonRetryModel(limited(plain, "verifier-no-think-retry", provider),
+                    "verifier-no-think-retry", jsonRetries);
+            return new ReviewModel() {
+                @Override
+                public String name() {
+                    return reasoning.name();
+                }
+
+                @Override
+                public InputBudget inputBudget(String system, String input, Map<String, Object> schema)
+                        throws Exception {
+                    return reasoning.inputBudget(system, input, schema);
+                }
+
+                @Override
+                public ModelGeneration generate(String system, String input, Map<String, Object> schema)
+                        throws Exception {
+                    try {
+                        return reasoning.generate(system, input, schema);
+                    } catch (OllamaModelClient.IncompleteGeneration exhausted) {
+                        return fallback.generate(system, input, schema);
+                    }
+                }
+            };
+        }
         return overview ? bounded : new JsonRetryModel(bounded, role, jsonRetries);
     }
 
@@ -319,6 +353,9 @@ public final class ReviewService implements AutoCloseable {
                             .filter(file -> !"removed".equals(file.status()))
                             .map(com.prreview.domain.model.FileChange::path)
                             .toList());
+        if (verified != null && "github".equals(snapshot.platform()))
+            verified.setLineFinder((path, literals) -> source.findLinesAtCommit(snapshot.headSha(), path, literals)
+                    .checked(snapshot.headSha(), path, literals));
         if (!platform.equals(snapshot.platform()) || !repository.equals(snapshot.repository()))
             throw new SecurityException("Review source is outside the configured data scope");
         var report =

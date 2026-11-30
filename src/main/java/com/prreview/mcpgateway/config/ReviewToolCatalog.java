@@ -50,6 +50,16 @@ public final class ReviewToolCatalog {
                             "originalLine", Map.of("type", "integer", "minimum", 1),
                             "literal", Map.of("type", "string", "minLength", 1, "maxLength", 16000),
                             "evidence", Map.of("type", "string", "minLength", 1, "maxLength", 16000)));
+    public static final String LINE_SEARCH_DESCRIPTION =
+            "Find bounded lines containing literals in a fully verified pinned changed-file head blob.";
+    public static final Map<String, Object> LINE_SEARCH =
+            Map.of("type", "object", "additionalProperties", false,
+                    "required", List.of("sha", "path", "literals"),
+                    "properties", Map.of(
+                            "sha", Map.of("type", "string", "pattern", "^[a-f0-9]{40}$"),
+                            "path", Map.of("type", "string", "minLength", 1),
+                            "literals", Map.of("type", "array", "minItems", 1, "maxItems", 8,
+                                    "items", Map.of("type", "string", "minLength", 3, "maxLength", 200))));
     private static final Map<String, String> DESCRIPTIONS =
             Map.of(
                     "get_change_snapshot",
@@ -68,17 +78,29 @@ public final class ReviewToolCatalog {
     }
 
     public static void validate(List<McpSchema.Tool> tools, boolean excerpts, boolean uniqueLine) {
+        validate(tools, excerpts, uniqueLine, false);
+    }
+
+    public static void validate(
+            List<McpSchema.Tool> tools, boolean excerpts, boolean uniqueLine, boolean lineSearch) {
         if (uniqueLine && !excerpts) throw new IllegalArgumentException("Line proofs require excerpts");
+        if (lineSearch && !uniqueLine) throw new IllegalArgumentException("Line search requires line proofs");
         var names = tools.stream()
                         .map(McpSchema.Tool::name)
                         .collect(Collectors.toSet());
         var expectedNames = new java.util.HashSet<>(DESCRIPTIONS.keySet());
         if (excerpts) expectedNames.add("get_file_excerpt");
         if (uniqueLine) expectedNames.add("check_unique_line");
+        if (lineSearch) expectedNames.add("find_lines");
         if (tools.size() != expectedNames.size() || !names.equals(expectedNames)) {
             throw new SecurityException("Downstream catalog changed");
         }
         for (var tool : tools) {
+            if (tool.name().equals("find_lines")) {
+                if (!LINE_SEARCH.equals(tool.inputSchema()) || !LINE_SEARCH_DESCRIPTION.equals(tool.description()))
+                    throw new SecurityException("Downstream line search catalog changed");
+                continue;
+            }
             if (tool.name().equals("check_unique_line")) {
                 if (!UNIQUE_LINE.equals(tool.inputSchema()) || !UNIQUE_LINE_DESCRIPTION.equals(tool.description()))
                     throw new SecurityException("Downstream line proof catalog changed");
@@ -113,7 +135,13 @@ public final class ReviewToolCatalog {
 
     public static Map<String, Map<String, Object>> schemas(
             Set<String> platforms, boolean excerpts, boolean uniqueLine) {
+        return schemas(platforms, excerpts, uniqueLine, false);
+    }
+
+    public static Map<String, Map<String, Object>> schemas(
+            Set<String> platforms, boolean excerpts, boolean uniqueLine, boolean lineSearch) {
         if (uniqueLine && !excerpts) throw new IllegalArgumentException("Line proofs require excerpts");
+        if (lineSearch && !uniqueLine) throw new IllegalArgumentException("Line search requires line proofs");
         var identity =
                 Map.<String, Object>of(
                         "jobId",
@@ -165,6 +193,14 @@ public final class ReviewToolCatalog {
                         "type", "object", "properties", properties,
                         "required", List.of("jobId", "repository", "number", "sha", "path",
                                 "line", "originalLine", "literal", "evidence"),
+                        "additionalProperties", false));
+            }
+            if (lineSearch && platform.equals("github")) {
+                var properties = new LinkedHashMap<>(identity);
+                properties.putAll(com.prreview.common.json.Json.map(LINE_SEARCH.get("properties")));
+                result.put("github.find_lines", Map.of(
+                        "type", "object", "properties", properties,
+                        "required", List.of("jobId", "repository", "number", "sha", "path", "literals"),
                         "additionalProperties", false));
             }
         }

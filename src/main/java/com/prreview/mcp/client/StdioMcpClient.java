@@ -47,7 +47,14 @@ public final class StdioMcpClient implements ChangeSource {
     public StdioMcpClient(
             String platform, String repository, int number, Map<String, String> environment,
             boolean excerpts, boolean uniqueLine) {
+        this(platform, repository, number, environment, excerpts, uniqueLine, false);
+    }
+
+    public StdioMcpClient(
+            String platform, String repository, int number, Map<String, String> environment,
+            boolean excerpts, boolean uniqueLine, boolean lineSearch) {
         if (uniqueLine && !excerpts) throw new IllegalArgumentException("Line proofs require excerpts");
+        if (lineSearch && !uniqueLine) throw new IllegalArgumentException("Line search requires line proofs");
         if (excerpts && !platform.equals("github"))
             throw new IllegalArgumentException("Excerpts are GitHub-only");
         String mainClass =
@@ -71,7 +78,8 @@ public final class StdioMcpClient implements ChangeSource {
                                 mainClass,
                                 repository,
                                 Integer.toString(number)),
-                                excerpts ? java.util.stream.Stream.of(uniqueLine ? "--unique-line-v1" : "--excerpt-v1")
+                                excerpts ? java.util.stream.Stream.of(lineSearch ? "--line-search-v1"
+                                                : uniqueLine ? "--unique-line-v1" : "--excerpt-v1")
                                         : java.util.stream.Stream.empty())
                                 .toArray(String[]::new))
                         .env(environment)
@@ -102,6 +110,7 @@ public final class StdioMcpClient implements ChangeSource {
                     Set.of("get_change_snapshot", "get_file_at_commit", "get_change_state"));
             if (excerpts) expected.add("get_file_excerpt");
             if (uniqueLine) expected.add("check_unique_line");
+            if (lineSearch) expected.add("find_lines");
             if (!names.equals(expected)) {
                 throw new IllegalStateException("Unexpected MCP catalog");
             }
@@ -145,6 +154,14 @@ public final class StdioMcpClient implements ChangeSource {
                 Map.of("sha", sha, "path", path, "line", line, "originalLine", originalLine,
                         "literal", literal, "evidence", evidence))), new TypeRef<>() {});
         return result.checked(sha, path, line, originalLine);
+    }
+
+    @Override
+    public com.prreview.domain.model.PinnedLineMatches findLinesAtCommit(
+            String sha, String path, java.util.List<String> literals) throws Exception {
+        com.prreview.domain.model.PinnedLineMatches result = Json.read(Json.write(call("find_lines",
+                Map.of("sha", sha, "path", path, "literals", literals))), new TypeRef<>() {});
+        return result.checked(sha, path, literals);
     }
 
     @Override

@@ -51,6 +51,30 @@ class GitHubExcerptTest {
     }
 
     @Test
+    void lineSearchScansTheVerifiedBlobAndFlagsTruncation() throws Exception {
+        String operation = "        \"operationId\": \"confirmBooking\",";
+        byte[] content = ("filler\n".repeat(20_000) + operation + "\n" + "    \"operationId\": \"x\",\n".repeat(40))
+                .getBytes(StandardCharsets.UTF_8);
+        var response = new AtomicReference<>(blob(content));
+        try (var fixture = new Fixture(response, new ArrayList<>())) {
+            var source = fixture.source();
+            source.snapshot();
+            var exact = source.findLinesAtCommit(HEAD, "file.txt", List.of("\"operationId\": \"confirmBooking\""));
+            assertEquals(List.of(new com.prreview.domain.model.PinnedFileExcerpt.Line(20_001, operation)), exact.lines());
+            assertFalse(exact.truncated());
+            var broad = source.findLinesAtCommit(HEAD, "file.txt", List.of("\"operationId\": \""));
+            assertEquals(32, broad.lines().size());
+            assertTrue(broad.truncated());
+            assertThrows(IllegalArgumentException.class, () -> source.findLinesAtCommit(HEAD, "file.txt", List.of("ab")));
+            assertThrows(IllegalArgumentException.class, () -> source.findLinesAtCommit(HEAD, "other.txt", List.of("abc")));
+            var wrongHash = new java.util.HashMap<>(blob(content));
+            wrongHash.put("sha", "0".repeat(40));
+            response.set(wrongHash);
+            assertThrows(IOException.class, () -> source.findLinesAtCommit(HEAD, "file.txt", List.of("abc")));
+        }
+    }
+
+    @Test
     void rejectsCorruptionInvalidUtf8BinaryAndOversizedExcerpt() throws Exception {
         byte[] content = "x\n".repeat(70_000).getBytes(StandardCharsets.UTF_8);
         var response = new AtomicReference<>(blob(content));

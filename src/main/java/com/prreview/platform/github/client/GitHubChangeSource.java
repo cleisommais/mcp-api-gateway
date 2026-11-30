@@ -201,6 +201,21 @@ public final class GitHubChangeSource {
                 .checked(sha, path, line, originalLine);
     }
 
+    public com.prreview.domain.model.PinnedLineMatches findLinesAtCommit(
+            String sha, String path, List<String> literals) throws Exception {
+        com.prreview.domain.model.PinnedLineMatches.validateLiterals(literals);
+        var matches = new ArrayList<PinnedFileExcerpt.Line>();
+        boolean[] truncated = {false};
+        String blob = scanPinnedBlob(sha, path, (number, text) -> {
+            if (literals.stream().noneMatch(text::contains)) return;
+            if (matches.size() >= com.prreview.domain.model.PinnedLineMatches.MAX_MATCHES
+                    || text.length() > 16_000) truncated[0] = true;
+            else matches.add(new PinnedFileExcerpt.Line(number, text));
+        });
+        return new com.prreview.domain.model.PinnedLineMatches(sha, path, blob, List.copyOf(literals),
+                List.copyOf(matches), truncated[0]).checked(sha, path, literals);
+    }
+
     @FunctionalInterface
     private interface BlobLineConsumer {
         void accept(int number, String text);
@@ -345,7 +360,7 @@ public final class GitHubChangeSource {
                 patch.lines().filter(line -> !line.isEmpty() && line.charAt(0) == prefix).count();
     }
 
-    private static String category(String path) {
+    public static String category(String path) {
         if (path.contains("/generated/") || path.endsWith(".lock")) return "generated";
         if (path.toLowerCase().contains("test")) return "test";
         if (path.endsWith(".md") || path.endsWith(".txt")) return "documentation";

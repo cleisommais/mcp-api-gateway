@@ -177,6 +177,60 @@ public class ReviewServiceTest {
         exercise(false, true);
     }
 
+    @Test
+    void reasoningVerifierThatExhaustsOutputGetsOneNonReasoningAttempt() throws Exception {
+        var thinking = new java.util.concurrent.CopyOnWriteArrayList<Object>();
+        var server = HttpServer.create(new InetSocketAddress("127.0.0.1", 0), 0);
+        server.createContext("/", exchange -> {
+            Object response;
+            switch (exchange.getRequestURI().getPath()) {
+                case "/api/version" -> response = Map.of("version", "synthetic");
+                case "/api/show" -> response = Map.of("details", Map.of(), "capabilities", List.of("thinking"));
+                case "/api/tags" -> response = Map.of("models", List.of());
+                case "/api/chat" -> {
+                    var request = Json.object(new String(exchange.getRequestBody().readAllBytes(),
+                            java.nio.charset.StandardCharsets.UTF_8));
+                    boolean verifier = String.valueOf(request.get("model")).equals("verifier-model");
+                    if (verifier) thinking.add(request.get("think"));
+                    boolean overview = Json.write(request.getOrDefault("format", Map.of())).contains("\"overview\"");
+                    String content = verifier
+                            ? Json.write(Map.of("decisions", List.of()))
+                            : overview ? Json.write(Map.of("overview", "Changed", "changes", List.of()))
+                            : Json.write(Map.of("summary", "Clean", "findings", List.of(Map.of(
+                                    "file", "A.java", "line", 1, "evidence", "broken();", "severity", "LOW",
+                                    "claim", "The call fails.", "explanation", "Concrete failure",
+                                    "claimType", "other", "claimNature", "other")), "changeDescription", "Changed"));
+                    boolean truncated = verifier && thinking.size() == 1;
+                    response = Map.of("done", true, "done_reason", truncated ? "length" : "stop",
+                            "message", Map.of("content", content), "prompt_eval_count", 5, "eval_count", 5);
+                }
+                default -> throw new AssertionError("Unexpected endpoint");
+            }
+            byte[] bytes = Json.write(response).getBytes(java.nio.charset.StandardCharsets.UTF_8);
+            exchange.sendResponseHeaders(200, bytes.length);
+            try (var output = exchange.getResponseBody()) {
+                output.write(bytes);
+            }
+        });
+        server.start();
+        try {
+            var env = Map.of("OLLAMA_BASE_URL", "http://127.0.0.1:" + server.getAddress().getPort() + "/",
+                    "REVIEW_MODE", "verified", "VERIFIER_MODEL", "verifier-model", "VERIFIER_THINK", "true",
+                    "REVIEW_TIMEOUT_SECONDS", "5");
+            try (var session = new ReviewService(env, "github", "owner/repo")) {
+                var report = session.review(source());
+                assertEquals(2, thinking.size());
+                assertEquals(true, thinking.get(0));
+                assertEquals(false, thinking.get(1));
+                var roles = Json.list(Json.map(Json.object(Json.write(report)).get("inference")).get("attempts"))
+                        .stream().map(attempt -> Json.map(attempt).get("role")).toList();
+                assertTrue(roles.contains("verifier-no-think-retry"), roles.toString());
+            }
+        } finally {
+            server.stop(0);
+        }
+    }
+
     private void exercise(boolean slow, boolean truncated) throws Exception {
         var count = new AtomicInteger();
         var server = HttpServer.create(new InetSocketAddress("127.0.0.1", 0), 0);
@@ -261,7 +315,7 @@ public class ReviewServiceTest {
                 if (slow) assertTrue(report.get("errors").toString().contains("TimeoutException"));
                 else {
                     assertEquals(
-                            "incomplete-or-disputed",
+                            "incomplete-or-unresolved",
                             Json.map(report.get("verification")).get("status"));
                     assertEquals("review-detailed-v2+claim-classification-v1", report.get("promptVersion"));
                     assertEquals("candidate-verifier-v1", Json.map(report.get("verification")).get("promptVersion"));

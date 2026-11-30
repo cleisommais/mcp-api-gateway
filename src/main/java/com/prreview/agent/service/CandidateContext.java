@@ -20,6 +20,20 @@ final class CandidateContext {
         boolean check(String path, int line, int originalLine, String literal, String evidence) throws Exception;
     }
     @FunctionalInterface interface InputFits { boolean test(String input) throws Exception; }
+    @FunctionalInterface interface LineFinder {
+        com.prreview.domain.model.PinnedLineMatches find(String path, List<String> literals) throws Exception;
+    }
+    private static final Pattern METHOD_KEY =
+            Pattern.compile("^( *)\"(get|put|post|delete|patch|options|head|trace)\": \\{$");
+    private static final Pattern PATH_KEY = Pattern.compile("^( *)\"(/[^\"]*)\": \\{$");
+    private static final Pattern OPERATION_ID = Pattern.compile("\"operationId\": \"([A-Za-z0-9_.-]+)\"");
+    private static final int CONTRACT_EXCERPT_CALLS = 80;
+    private LineFinder lineFinder;
+    private final Map<String, TreeMap<Integer, String>> contractLines = new HashMap<>();
+    private final Set<String> unreadableContracts = new HashSet<>();
+    private final Map<String, com.prreview.domain.model.PinnedLineMatches> searches = new HashMap<>();
+    private final Map<String, List<int[]>> suppliedContractLines = new HashMap<>();
+    private int contractExcerptCalls;
     private final Reader reader;
     private final Excerpter excerpter;
     private final LineProver lineProver;
@@ -60,6 +74,7 @@ final class CandidateContext {
                 && requestFits.test(input);
         unavailableCandidates.clear();
         unavailableReasons.clear();
+        suppliedContractLines.clear();
         if (candidates.size() > 20) throw new java.io.IOException("Too many candidates");
         var payload = new LinkedHashMap<String, Object>();
         payload.put("change", Json.object(context));
@@ -81,7 +96,18 @@ final class CandidateContext {
         }
         for (String contract : contracts) {
             try {
-                var document = Json.object(read(contract));
+                Map<String, Object> document;
+                try {
+                    if (unreadableContracts.contains(contract)) throw new java.io.IOException("Contract unreadable");
+                    document = Json.object(read(contract));
+                } catch (Exception unreadable) {
+                    unreadableContracts.add(contract);
+                    // A contract above the full-read limit is searched by verified excerpts only.
+                    if (lineFinder == null || excerpter == null) throw unreadable;
+                    if (!addContractExcerpts(contract, hints, operations, payload, fitsInput))
+                        payload.put("contractContextIncomplete", true);
+                    continue;
+                }
                 var paths = Json.map(document.getOrDefault("paths", Map.of()));
                 for (var path : paths.entrySet()) for (var method : Json.map(path.getValue()).entrySet()) {
                     if (!(method.getValue() instanceof Map<?, ?> operation)
@@ -308,6 +334,20 @@ final class CandidateContext {
         return atLine && matches == 1;
     }
 
+    boolean verifyCounterEvidence(Map<String, Object> candidate, List<?> evidence, Map<String, Object> payload)
+            throws Exception {
+        if (evidence.isEmpty() || evidence.size() > 3) return false;
+        boolean independent = false;
+        for (Object value : evidence) {
+            var location = location(value, payload, true);
+            if (location == null) return false;
+            boolean candidateLine = location.path().equals(candidate.get("file"))
+                    && location.line() == ((Number) candidate.get("line")).intValue();
+            if (!candidateLine && location.text().replaceAll("\\s", "").length() >= 4) independent = true;
+        }
+        return independent;
+    }
+
     boolean verifyRuntimeEvidence(List<?> evidence, Map<String, Object> payload) throws Exception {
         if (evidence.isEmpty() || evidence.size() > 2) return false;
         for (Object value : evidence) if (location(value, payload) == null) return false;
@@ -317,6 +357,11 @@ final class CandidateContext {
     private record Location(String path, int line, int column, String text, String fullLine) {}
 
     private Location location(Object value, Map<String, Object> payload) throws Exception {
+        return location(value, payload, false);
+    }
+
+    /** Relaxed locations accept an exact trimmed substring anywhere on the cited pinned line. */
+    private Location location(Object value, Map<String, Object> payload, boolean relaxed) throws Exception {
         if (!(value instanceof Map<?, ?>)) return null;
         var location = Json.map(value);
         if (!location.keySet().equals(Set.of("file", "line", "column", "text"))
@@ -333,7 +378,13 @@ final class CandidateContext {
         var heads = Json.map(payload.getOrDefault("pinnedHeadContext", Map.of()));
         var related = Json.map(payload.getOrDefault("pinnedRelatedContext", Map.of()));
         Object rawContext = heads.containsKey(path) ? heads.get(path) : related.get(path);
-        if (!(rawContext instanceof Map<?, ?>)) return null;
+        if (!(rawContext instanceof Map<?, ?>)) {
+            boolean supplied = suppliedContractLines.getOrDefault(path, List.of()).stream()
+                    .anyMatch(range -> range[0] <= line && line <= range[1]);
+            String known = supplied ? contractLines.getOrDefault(path, new TreeMap<>()).get((int) line) : null;
+            if (known == null || !matches(known, text, column, relaxed)) return null;
+            return new Location(path, (int) line, (int) column, text, known);
+        }
         var visible = Json.map(rawContext);
         String rawLine;
         if (excerptPaths.contains(path)) {
@@ -347,11 +398,15 @@ final class CandidateContext {
             rawLine = lines[(int) line - 1];
         }
         String actual = rawLine.endsWith("\r") ? rawLine.substring(0, rawLine.length() - 1) : rawLine;
-        if (column - 1 > actual.length() || !actual.startsWith(text, (int) column - 1))
-            return null;
+        if (!matches(actual, text, column, relaxed)) return null;
         if (!Boolean.TRUE.equals(visible.get("complete"))
                 && !visibleLine(visible, (int) line, rawLine)) return null;
         return new Location(path, (int) line, (int) column, text, actual);
+    }
+
+    private static boolean matches(String actual, String text, long column, boolean relaxed) {
+        if (relaxed) return text.strip().length() >= 4 && actual.contains(text.strip());
+        return column - 1 <= actual.length() && actual.startsWith(text, (int) column - 1);
     }
 
     private static boolean visibleLine(Map<String, Object> context, int line, String actual) {
@@ -549,6 +604,215 @@ final class CandidateContext {
             result.add(text.toString());
         }
         return result;
+    }
+
+    void setLineFinder(LineFinder finder) { lineFinder = finder; }
+
+    /** Adds operations found by verified excerpts; returns false when any needed part is missing. */
+    private boolean addContractExcerpts(String contract, CharSequence hints, List<Object> operations,
+            Map<String, Object> payload, InputFits fitsInput) throws Exception {
+        boolean complete = true;
+        var ids = new LinkedHashMap<Integer, String>();
+        var all = find(contract, List.of("\"operationId\": \""));
+        var found = new ArrayList<>(all.lines());
+        if (all.truncated()) {
+            found.clear();
+            var tokens = new LinkedHashSet<String>();
+            var names = Pattern.compile("(?<![A-Za-z0-9_])[a-z][A-Za-z0-9]*[A-Z][A-Za-z0-9]*").matcher(hints);
+            while (names.find() && tokens.size() < 24) tokens.add(names.group());
+            var batch = new ArrayList<String>();
+            for (String token : tokens) {
+                batch.add("\"operationId\": \"" + token + "\"");
+                if (batch.size() < 8) continue;
+                var matches = find(contract, List.copyOf(batch));
+                if (matches.truncated()) complete = false;
+                found.addAll(matches.lines());
+                batch.clear();
+            }
+            if (!batch.isEmpty()) {
+                var matches = find(contract, List.copyOf(batch));
+                if (matches.truncated()) complete = false;
+                found.addAll(matches.lines());
+            }
+        }
+        for (var line : found) {
+            var matcher = OPERATION_ID.matcher(line.text());
+            if (!matcher.find()) continue;
+            String id = matcher.group(1);
+            if (Pattern.compile("(?<![A-Za-z0-9_])" + Pattern.quote(id) + "(?![A-Za-z0-9_])").matcher(hints).find())
+                ids.put(line.number(), id);
+        }
+        for (var located : ids.entrySet()) {
+            if (operations.size() >= 3) break;
+            var block = block(contract, located.getKey(), METHOD_KEY);
+            if (block == null) { complete = false; continue; }
+            String path = enclosingPath(contract, block.start(), block.indent());
+            if (path == null) { complete = false; continue; }
+            var references = new ArrayList<Object>();
+            boolean referencesComplete = excerptReferences(contract, block.value(), references, new HashSet<>(), 0);
+            complete &= referencesComplete;
+            var entry = new LinkedHashMap<String, Object>();
+            entry.put("file", contract);
+            entry.put("path", path);
+            entry.put("method", block.key());
+            entry.put("operation", block.value());
+            entry.put("resolvedReferences", references);
+            entry.put("source", "verified-excerpt");
+            entry.put("lines", List.of(block.start(), block.end()));
+            operations.add(entry);
+            payload.put("contractScope", "Contract operations were extracted from integrity-checked excerpts of the"
+                    + " pinned blob; the remaining contract was not supplied and cannot establish absence.");
+            if (!fits(payload, fitsInput)) {
+                entry.remove("resolvedReferences");
+                complete = false;
+                if (!fits(payload, fitsInput)) { operations.removeLast(); continue; }
+            }
+            var ranges = suppliedContractLines.computeIfAbsent(contract, ignored -> new ArrayList<>());
+            ranges.add(new int[] {block.start(), block.end()});
+            if (entry.containsKey("resolvedReferences"))
+                for (Object reference : references) {
+                    var lines = Json.list(Json.map(reference).get("lines"));
+                    ranges.add(new int[] {((Number) lines.get(0)).intValue(), ((Number) lines.get(1)).intValue()});
+                }
+        }
+        return complete;
+    }
+
+    private record Block(String key, Object value, int start, int end, int indent) {}
+
+    /** Finds the JSON object opened by the nearest preceding key line and closed at its indentation. */
+    private Block block(String contract, int anchor, Pattern keyPattern) throws Exception {
+        int anchorIndent = indentation(lineAt(contract, anchor));
+        int start = -1;
+        java.util.regex.Matcher key = null;
+        for (int line = anchor; line >= Math.max(1, anchor - 200); line--) {
+            String text = lineAt(contract, line);
+            if (text == null) return null;
+            var matcher = keyPattern.matcher(text);
+            if (matcher.matches() && (line == anchor || matcher.group(1).length() < anchorIndent)) {
+                start = line;
+                key = matcher;
+                break;
+            }
+        }
+        if (start < 0) return null;
+        int indent = key.group(1).length();
+        String close = " ".repeat(indent) + "}";
+        var body = new StringBuilder("{");
+        for (int line = start + 1; line <= start + 1200; line++) {
+            String text = lineAt(contract, line);
+            if (text == null) return null;
+            if (text.equals(close) || text.equals(close + ",")) {
+                try {
+                    return new Block(key.group(2), Json.object(body.append('}').toString()), start, line, indent);
+                } catch (Exception invalid) {
+                    return null;
+                }
+            }
+            body.append(text).append('\n');
+        }
+        return null;
+    }
+
+    private String enclosingPath(String contract, int methodLine, int methodIndent) throws Exception {
+        for (int line = methodLine - 1; line >= Math.max(1, methodLine - 1200); line--) {
+            String text = lineAt(contract, line);
+            if (text == null) return null;
+            if (indentation(text) >= methodIndent || text.isBlank()) continue;
+            var matcher = PATH_KEY.matcher(text);
+            return matcher.matches() && matcher.group(1).length() == methodIndent - 2 ? matcher.group(2) : null;
+        }
+        return null;
+    }
+
+    private boolean excerptReferences(String contract, Object value, List<Object> found, Set<String> visited, int depth)
+            throws Exception {
+        if (depth > 12 || found.size() >= 16) return false;
+        boolean complete = true;
+        if (value instanceof Map<?, ?> map) {
+            if (map.get("$ref") instanceof String reference && visited.add(reference)) {
+                var definition = excerptDefinition(contract, reference);
+                if (definition == null) complete = false;
+                else {
+                    found.add(Map.of("ref", reference, "definition", definition.value(),
+                            "source", "verified-excerpt", "lines", List.of(definition.start(), definition.end())));
+                    complete &= excerptReferences(contract, definition.value(), found, visited, depth + 1);
+                }
+            }
+            for (var entry : map.entrySet())
+                if (!"$ref".equals(entry.getKey()))
+                    complete &= excerptReferences(contract, entry.getValue(), found, visited, depth + 1);
+        } else if (value instanceof List<?> list) {
+            for (Object item : list) complete &= excerptReferences(contract, item, found, visited, depth + 1);
+        }
+        return complete;
+    }
+
+    private Block excerptDefinition(String contract, String reference) throws Exception {
+        var segments = reference.split("/");
+        if (segments.length != 4 || !reference.startsWith("#/components/")) return null;
+        String kind = segments[2], name = segments[3].replace("~1", "/").replace("~0", "~");
+        if (name.length() < 1 || name.length() > 150 || name.indexOf('"') >= 0 || name.indexOf('\\') >= 0) return null;
+        var components = find(contract, List.of("\"components\": {"));
+        if (components.truncated() || components.lines().size() != 1) return null;
+        int componentsLine = components.lines().getFirst().number();
+        int entryIndent = indentation(components.lines().getFirst().text()) + 4;
+        var matches = find(contract, List.of("\"" + name + "\": {"));
+        if (matches.truncated()) return null;
+        var entries = matches.lines().stream()
+                .filter(line -> line.number() > componentsLine && indentation(line.text()) == entryIndent
+                        && line.text().strip().equals("\"" + name + "\": {"))
+                .toList();
+        for (var entry : entries) {
+            if (entries.size() > 1) {
+                // Ambiguous names must be attributed to the referenced components section.
+                String section = null;
+                for (int line = entry.number() - 1; line > componentsLine && line >= entry.number() - 600; line--) {
+                    String text = lineAt(contract, line);
+                    if (text == null) return null;
+                    if (indentation(text) == entryIndent - 2 && !text.isBlank()) {
+                        var matcher = Pattern.compile("^ *\"([A-Za-z]+)\": \\{$").matcher(text);
+                        section = matcher.matches() ? matcher.group(1) : null;
+                        break;
+                    }
+                }
+                if (!kind.equals(section)) continue;
+            }
+            var block = block(contract, entry.number(),
+                    Pattern.compile("^( *)\"(" + Pattern.quote(name) + ")\": \\{$"));
+            if (block != null && block.start() == entry.number()) return block;
+        }
+        return null;
+    }
+
+    private com.prreview.domain.model.PinnedLineMatches find(String contract, List<String> literals) throws Exception {
+        String key = contract + "\n" + String.join("\n", literals);
+        var cached = searches.get(key);
+        if (cached == null) {
+            if (contractExcerptCalls >= CONTRACT_EXCERPT_CALLS) throw new java.io.IOException("Contract excerpt budget exhausted");
+            contractExcerptCalls++;
+            cached = lineFinder.find(contract, literals);
+            searches.put(key, cached);
+        }
+        return cached;
+    }
+
+    private String lineAt(String contract, int line) throws Exception {
+        if (line < 1) return null;
+        var known = contractLines.computeIfAbsent(contract, ignored -> new TreeMap<>());
+        if (known.containsKey(line)) return known.get(line);
+        if (contractExcerptCalls >= CONTRACT_EXCERPT_CALLS) return null;
+        contractExcerptCalls++;
+        var excerpt = excerpter.read(contract, line, 24);
+        for (var entry : excerpt.lines()) known.put(entry.number(), entry.text());
+        return known.get(line);
+    }
+
+    private static int indentation(String text) {
+        if (text == null) return -1;
+        int count = 0;
+        while (count < text.length() && text.charAt(count) == ' ') count++;
+        return count;
     }
 
     private String read(String path) throws Exception {

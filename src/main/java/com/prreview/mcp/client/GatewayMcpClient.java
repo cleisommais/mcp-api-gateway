@@ -35,6 +35,8 @@ public final class GatewayMcpClient implements ChangeSource {
     private boolean excerptUnavailable;
     private McpSyncClient proofClient;
     private boolean proofUnavailable;
+    private McpSyncClient searchClient;
+    private boolean searchUnavailable;
     private ChangeSnapshot pinned;
 
     public GatewayMcpClient(URI endpoint, String secret, String repository, int number) {
@@ -228,6 +230,51 @@ public final class GatewayMcpClient implements ChangeSource {
     }
 
     @Override
+    public com.prreview.domain.model.PinnedLineMatches findLinesAtCommit(
+            String sha, String path, java.util.List<String> literals) throws Exception {
+        if (!platform.equals("github") || searchUnavailable)
+            throw new IOException("Pinned line search unavailable");
+        com.prreview.domain.model.PinnedLineMatches.validateLiterals(literals);
+        if (searchClient == null) {
+            var transport = HttpClientStreamableHttpTransport.builder(endpoint.toString())
+                    .endpoint("/mcp-v4")
+                    .requestBuilder(HttpRequest.newBuilder().header("Authorization", "Bearer " + secret))
+                    .build();
+            var candidate = McpClient.sync(transport).initializationTimeout(Duration.ofSeconds(15))
+                    .requestTimeout(Duration.ofMinutes(3)).build();
+            try {
+                var profile = candidate.initialize();
+                if (!"review-mcp-gateway".equals(profile.serverInfo().name())
+                        || !"0.6.0".equals(profile.serverInfo().version())
+                        || !"2025-11-25".equals(profile.protocolVersion()))
+                    throw new IOException("Unknown line search profile");
+                var tools = candidate.listTools().tools().stream()
+                        .filter(t -> t.name().equals("github.find_lines")).toList();
+                if (tools.size() != 1 || !tools.getFirst().inputSchema().equals(
+                        com.prreview.mcpgateway.config.ReviewToolCatalog.schemas(Set.of("github"), true, true, true)
+                                .get("github.find_lines")))
+                    throw new IOException("Unknown line search catalog");
+                searchClient = candidate;
+            } catch (Exception error) {
+                searchUnavailable = true;
+                candidate.closeGracefully();
+                throw new IOException("Pinned line search unavailable", error);
+            }
+        }
+        var args = scope(true);
+        args.put("sha", sha);
+        args.put("path", path);
+        args.put("literals", literals);
+        var response = searchClient.callTool(McpSchema.CallToolRequest.builder("github.find_lines")
+                .arguments(args).build());
+        if (Boolean.TRUE.equals(response.isError()) || response.structuredContent() == null)
+            throw new IOException("Pinned line search failed");
+        com.prreview.domain.model.PinnedLineMatches matches = Json.read(
+                Json.write(response.structuredContent()), new TypeRef<>() {});
+        return matches.checked(sha, path, literals);
+    }
+
+    @Override
     public boolean isCurrent(ChangeSnapshot snapshot) throws Exception {
         return Boolean.TRUE.equals(
                 Json.map(call(platform + ".get_change_state", scope(true))).get("current"));
@@ -270,6 +317,7 @@ public final class GatewayMcpClient implements ChangeSource {
         } finally {
             if (excerptClient != null) excerptClient.closeGracefully();
             if (proofClient != null) proofClient.closeGracefully();
+            if (searchClient != null) searchClient.closeGracefully();
             client.closeGracefully();
         }
     }

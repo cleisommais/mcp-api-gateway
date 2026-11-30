@@ -36,6 +36,39 @@ class McpGatewayExcerptTest {
             assertThrows(SecurityException.class, () -> ReviewToolCatalog.validate(extended.catalog()));
             assertThrows(SecurityException.class, () -> ReviewToolCatalog.validate(proofs.catalog(), true));
         }
+        try (var search = new StdioMcpClient("github", "owner/repo", 1, Map.of(), true, true, true)) {
+            assertEquals(6, search.catalog().size());
+            ReviewToolCatalog.validate(search.catalog(), true, true, true);
+            assertThrows(SecurityException.class, () -> ReviewToolCatalog.validate(search.catalog(), true, true));
+        }
+    }
+
+    @Test
+    void lineSearchEnforcesPinnedScopeAndLiteralBoundsBeforeBackend() throws Exception {
+        var backend = new Backend();
+        try (var service = new McpGatewayService(McpGatewayServiceTest.config(8), (s,r,n) -> backend, e -> {})) {
+            service.invoke("poc-worker", "github.get_change_snapshot", McpGatewayServiceTest.scope(false));
+            var args = McpGatewayServiceTest.scope(true);
+            args.put("path", "file.txt"); args.put("literals", List.of("\"operationId\": \""));
+            var matches = (com.prreview.domain.model.PinnedLineMatches)
+                    service.invoke("poc-worker", "github.find_lines", args);
+            assertEquals(List.of(new PinnedFileExcerpt.Line(7, "  \"operationId\": \"x\"")), matches.lines());
+            for (var entry : List.of(
+                    Map.entry("sha", (Object) "a".repeat(40)), Map.entry("path", "other.txt"),
+                    Map.entry("path", "../file.txt"), Map.entry("literals", List.of()),
+                    Map.entry("literals", List.of("ab")), Map.entry("literals", List.of("a\nb c")),
+                    Map.entry("literals", List.of("abc", "abc")), Map.entry("literals", "abc"),
+                    Map.entry("literals", java.util.Collections.nCopies(9, "abc")),
+                    Map.entry("repository", "owner/other"))) {
+                var invalid = new java.util.HashMap<>(args);
+                invalid.put(entry.getKey(), entry.getValue());
+                assertThrows(SecurityException.class, () -> service.invoke("poc-worker", "github.find_lines", invalid),
+                        entry.toString());
+            }
+            assertEquals(1, backend.searches);
+            backend.corrupt = true;
+            assertThrows(java.io.IOException.class, () -> service.invoke("poc-worker", "github.find_lines", args));
+        }
     }
 
     private static final class Backend implements McpGatewayService.Backend {
@@ -61,6 +94,12 @@ class McpGatewayExcerptTest {
                     "d".repeat(40), line, originalLine, true);
         }
         public boolean isCurrent(ChangeSnapshot ignored) { return true; }
+        int searches;
+        public com.prreview.domain.model.PinnedLineMatches findLinesAtCommit(String sha, String path, List<String> literals) {
+            searches++;
+            return new com.prreview.domain.model.PinnedLineMatches(sha, corrupt ? "other.txt" : path, "d".repeat(40),
+                    literals, List.of(new PinnedFileExcerpt.Line(7, "  \"operationId\": \"x\"")), false);
+        }
         public void close() {}
     }
 

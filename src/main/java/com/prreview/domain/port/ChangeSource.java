@@ -19,6 +19,11 @@ public interface ChangeSource extends AutoCloseable {
         throw new java.io.IOException("Pinned line proofs are unavailable");
     }
 
+    default com.prreview.domain.model.PinnedLineMatches findLinesAtCommit(
+            String sha, String path, java.util.List<String> literals) throws Exception {
+        throw new java.io.IOException("Pinned line search is unavailable");
+    }
+
     boolean isCurrent(ChangeSnapshot snapshot) throws Exception;
 
     @Override

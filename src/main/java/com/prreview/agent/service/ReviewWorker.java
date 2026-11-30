@@ -158,6 +158,12 @@ public final class ReviewWorker {
                                 }
 
                                 @Override
+                                public com.prreview.domain.model.PinnedLineMatches findLinesAtCommit(
+                                        String sha, String path, java.util.List<String> literals) throws Exception {
+                                    return source.findLinesAtCommit(sha, path, literals);
+                                }
+
+                                @Override
                                 public boolean isCurrent(ChangeSnapshot snap) throws Exception {
                                     return source.isCurrent(snap);
                                 }

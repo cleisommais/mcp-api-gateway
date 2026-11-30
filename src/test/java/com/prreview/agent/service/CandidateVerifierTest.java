@@ -288,6 +288,112 @@ public class CandidateVerifierTest {
         assertNotNull(batch.get("failureDetail"));
     }
 
+    private String dispute(List<?> counterEvidence) throws Exception {
+        return Json.write(Map.of("decisions", List.of(Map.of(
+                "index", 0, "verdict", "disputed", "reason", "The guard on line 2 prevents the failure",
+                "claimType", "other", "claimNature", "other", "occurrences", List.of(),
+                "runtimeEvidence", List.of(), "counterEvidence", counterEvidence,
+                "causalExplanation", Map.of("trigger", "", "executionPath", "", "effect", "")))));
+    }
+
+    private Map<String, Object> runDisputed(List<?> counterEvidence) throws Exception {
+        var verifier = new CandidateVerifier(model(primary(List.of(finding))), model(dispute(counterEvidence)), 3096);
+        verifier.setSource(path -> "broken();\nguardAgainstFailure();\n");
+        return run(verifier);
+    }
+
+    @Test
+    void refutationWithVerifiedCounterEvidenceIsTerminalAndRetained() throws Exception {
+        var report = Json.object(Json.write(runDisputed(List.of(Map.of("file", "A.java", "line", 2, "column", 1,
+                "text", "guardAgainstFailure();")))));
+        assertEquals("complete", report.get("status"));
+        assertEquals("analyzed", Json.map(Json.list(report.get("coverage")).getFirst()).get("status"));
+        assertTrue(Json.list(report.get("findings")).isEmpty());
+        var refuted = Json.list(report.get("refutedCandidates"));
+        assertEquals(1, refuted.size());
+        assertEquals(finding.get("claim"), Json.map(refuted.getFirst()).get("claim"));
+        assertEquals(Map.of("published", 0, "refuted", 1, "unresolved", 0, "notVerified", 0),
+                report.get("candidateOutcomes"));
+        assertEquals("candidate-checks-complete", Json.map(report.get("verification")).get("status"));
+        assertEquals("success", com.prreview.platform.github.service.GitHubCheckPublisher.conclusion(report));
+        assertTrue(com.prreview.platform.github.service.GitHubReviewPublisher.summary("b".repeat(40), report, "")
+                .contains("**1 refuted**"));
+    }
+
+    @Test
+    void refutationWithoutIndependentPinnedCounterEvidenceStaysPartial() throws Exception {
+        for (var counterEvidence : List.<List<?>>of(
+                List.of(),
+                List.of(Map.of("file", "A.java", "line", 2, "column", 1, "text", "inventedGuard();")),
+                List.of(Map.of("file", "A.java", "line", 1, "column", 1, "text", "broken();")),
+                List.of(Map.of("file", "A.java", "line", 9, "column", 1, "text", "guardAgainstFailure();")))) {
+            var report = runDisputed(counterEvidence);
+            assertEquals("partial", report.get("status"), counterEvidence.toString());
+            var coverage = Json.map(Json.list(report.get("coverage")).getFirst());
+            assertEquals("partial", coverage.get("status"));
+            assertEquals("Unresolved candidate: disputed without verified counter-evidence", coverage.get("reason"));
+            assertTrue(Json.list(report.get("refutedCandidates")).isEmpty());
+            assertEquals("failure", com.prreview.platform.github.service.GitHubCheckPublisher.conclusion(report));
+        }
+    }
+
+    @Test
+    void refutationAcceptsTrimmedCounterEvidenceAndUniqueLineProofs() throws Exception {
+        var trimmed = new CandidateVerifier(model(primary(List.of(finding))), model(dispute(List.of(
+                Map.of("file", "A.java", "line", 2, "column", 1, "text", "finally {")))), 3096);
+        trimmed.setSource(path -> "broken();\n    } finally {\n");
+        assertEquals(1, Json.list(run(trimmed).get("refutedCandidates")).size());
+
+        var duplicate = new java.util.LinkedHashMap<>(finding);
+        duplicate.put("claimType", "multiple_occurrences");
+        for (String file : List.of("broken();\nother();\n", "broken();\nbroken();\n")) {
+            var verifier = new CandidateVerifier(model(primary(List.of(duplicate))), model(dispute(List.of(
+                    Map.of("file", "A.java", "line", 1, "column", 1, "text", "broken();")))), 3096);
+            verifier.setSource(path -> file);
+            var report = run(verifier);
+            assertEquals(file.contains("other") ? 1 : 0, Json.list(report.get("refutedCandidates")).size(), file);
+            assertEquals(file.contains("other") ? "complete" : "partial", report.get("status"), file);
+        }
+    }
+
+    @Test
+    void invalidPrimaryEvidenceGetsExactlyOneStructuredRetry() throws Exception {
+        var invalid = new java.util.LinkedHashMap<>(finding);
+        invalid.put("evidence", "not in the patch();");
+        var calls = new AtomicInteger();
+        var systems = new java.util.ArrayList<String>();
+        String bad = primary(List.of(invalid)), clean = primary(List.of());
+        var recovering = new ReviewModel() {
+            @Override public String name() { return "recovering"; }
+            @Override public ModelGeneration generate(String system, String input, Map<String, Object> schema) {
+                systems.add(system);
+                return new ModelGeneration(calls.getAndIncrement() == 0 ? bad : clean, 1, 10, 5);
+            }
+        };
+        var report = run(new CandidateVerifier(recovering, model(decision("supported")), 3096));
+        assertEquals(2, calls.get());
+        assertTrue(systems.get(1).contains("YOUR PREVIOUS RESPONSE FOR THIS SAME INPUT WAS REJECTED"));
+        assertEquals("complete", report.get("status"));
+        var batches = Json.list(Json.map(report.get("verification")).get("batches"));
+        assertEquals(1, batches.size());
+        assertEquals("invalid-primary-evidence; verifier not called",
+                Json.map(Json.map(batches.getFirst()).get("retry")).get("previousStatus"));
+
+        calls.set(0);
+        var stubborn = new ReviewModel() {
+            @Override public String name() { return "stubborn"; }
+            @Override public ModelGeneration generate(String system, String input, Map<String, Object> schema) {
+                calls.incrementAndGet();
+                return new ModelGeneration(bad, 1, 10, 5);
+            }
+        };
+        var failed = run(new CandidateVerifier(stubborn, model(decision("supported")), 3096));
+        assertEquals(2, calls.get());
+        assertEquals("partial", failed.get("status"));
+        assertTrue(String.valueOf(Json.map(Json.list(failed.get("coverage")).getFirst()).get("reason"))
+                .startsWith("Primary candidate evidence remained invalid after one structured retry"));
+    }
+
     @Test
     void agreementPreservesFindingAndIncludesBothCallsInUsage() throws Exception {
         var report =

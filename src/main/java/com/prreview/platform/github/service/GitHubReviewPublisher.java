@@ -154,6 +154,18 @@ public final class GitHubReviewPublisher {
                                     + " saved report for preserved primary findings and"
                                     + " disagreements.\n\n");
         }
+        long partialFiles = Json.list(report.get("coverage")).stream().map(Json::map)
+                .filter(entry -> !List.of("analyzed", "excluded").contains(entry.get("status"))).count();
+        long excludedFiles = Json.list(report.get("coverage")).stream().map(Json::map)
+                .filter(entry -> "excluded".equals(entry.get("status"))).count();
+        if (report.get("candidateOutcomes") instanceof Map<?, ?> rawOutcomes) {
+            var outcomes = Json.map(rawOutcomes);
+            result.append("Candidate outcomes: **").append(outcomes.get("published")).append(" published**, **")
+                    .append(outcomes.get("refuted")).append(" refuted** (withheld; verifier counter-evidence checked against the pinned head), **")
+                    .append(outcomes.get("unresolved")).append(" unresolved**. Files: **")
+                    .append(partialFiles).append(" partial/pending**, ")
+                    .append(excludedFiles).append(" excluded by policy.\n\n");
+        }
         var findings = Json.list(report.get("findings"));
         long pending =
                 Json.list(report.get("coverage")).stream()
@@ -245,6 +257,22 @@ public final class GitHubReviewPublisher {
             }
         }
         var errors = Json.list(report.getOrDefault("errors", List.of()));
+        var refuted = Json.list(report.getOrDefault("refutedCandidates", List.of()));
+        if (!refuted.isEmpty() && result.length() < 50_000) {
+            result.append("\n<details>\n<summary>Refuted candidates withheld (").append(refuted.size())
+                    .append(")</summary>\n\n");
+            for (Object item : refuted) {
+                if (result.length() > 54_000) {
+                    result.append("- Additional refuted candidates are listed in the saved report.\n");
+                    break;
+                }
+                var candidate = Json.map(item);
+                result.append("- ").append(escape(clip(String.valueOf(candidate.get("file")), 200))).append(':')
+                        .append(candidate.get("line")).append(" — ")
+                        .append(escape(clip(String.valueOf(candidate.get("claim")), 200))).append('\n');
+            }
+            result.append("\n</details>\n");
+        }
         if (!errors.isEmpty()) {
             result.append("\nInference/validation errors (first three):\n");
             for (Object error : errors.subList(0, Math.min(errors.size(), 3)))
