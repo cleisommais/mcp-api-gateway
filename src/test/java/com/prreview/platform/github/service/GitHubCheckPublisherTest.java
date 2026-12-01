@@ -76,7 +76,8 @@ class GitHubCheckPublisherTest {
                             () -> publisher.complete(job, report(), 77));
                 }
                 publisher.failIfUnfinished(job);
-                assertEquals("failure", fixture.runs.getLast().get("conclusion"));
+                // Advisory checks never claim success for an unfinished review, but do not block the merge.
+                assertEquals("neutral", fixture.runs.getLast().get("conclusion"));
             }
         }
     }

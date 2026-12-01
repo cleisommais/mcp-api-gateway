@@ -8,7 +8,7 @@ import java.time.Instant;
 import java.util.List;
 import java.util.Map;
 
-/** A required check fails closed on severe findings or incomplete coverage. */
+/** Reports review results as a check; it is advisory (neutral) unless REVIEW_CHECK_BLOCKING=true. */
 public final class GitHubCheckPublisher {
     public static final String NAME = "MCP PR review";
     private final GitHubApiClient api;
@@ -50,12 +50,14 @@ public final class GitHubCheckPublisher {
 
     public void complete(ReviewJob job, Map<String, Object> report, long commentId) throws Exception {
         ensureCurrent(job);
-        update(job, Map.of("status", "completed", "conclusion", conclusion(report),
+        String assessment = conclusion(report);
+        update(job, Map.of("status", "completed", "conclusion", published(assessment),
                 "completed_at", Instant.now().toString(),
                 "details_url", "https://github.com/" + job.repository() + "/pull/" + job.number()
                         + "#issuecomment-" + commentId,
-                "output", Map.of("title", "success".equals(conclusion(report))
-                        ? "Review completed without HIGH/CRITICAL findings" : "Review requires attention",
+                "output", Map.of("title", "success".equals(assessment)
+                        ? "Review completed without HIGH/CRITICAL findings"
+                        : "Review requires attention (advisory, does not block merge)",
                         "summary", GitHubReviewPublisher.summary(job.headSha(), report, ""))));
         ensureCurrent(job);
         finished = true;
@@ -63,10 +65,16 @@ public final class GitHubCheckPublisher {
 
     public void failIfUnfinished(ReviewJob job) throws Exception {
         if (id == null || finished) return;
-        update(job, Map.of("status", "completed", "conclusion", "failure",
+        update(job, Map.of("status", "completed", "conclusion", published("failure"),
                 "completed_at", Instant.now().toString(), "output", Map.of("title", "Review did not complete",
                         "summary", "No passing review is available for this job. Inspect the review API for failure details.")));
         finished = true;
+    }
+
+    /** Advisory by default: GitHub treats neutral as passing, so findings never block a merge. */
+    static String published(String assessment) {
+        boolean blocking = "true".equalsIgnoreCase(System.getenv("REVIEW_CHECK_BLOCKING"));
+        return blocking || "success".equals(assessment) ? assessment : "neutral";
     }
 
     public static String conclusion(Map<String, Object> raw) throws Exception {

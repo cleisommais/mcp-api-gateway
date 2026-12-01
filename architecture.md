@@ -137,7 +137,7 @@ sequenceDiagram
     Worker->>Model: Bounded overview synthesis
     Worker->>DB: Save final report
     Worker->>GitHub: Reconcile summary and inline comments
-    Worker->>GitHub: Complete required check
+    Worker->>GitHub: Complete optional advisory check
     Worker->>DB: Save terminal state and comment ID
     Client->>API: GET /api/reviews/{jobId}
     API-->>Client: progress, report and commentUrl
@@ -250,7 +250,7 @@ The byte estimator is conservative and is not an exact tokenizer. The larger run
 
 The summary shows the pinned commit, assessment, overview, severity counts, finding locations, per-file changes and coverage limitations. Its table is bounded by comment length rather than an arbitrary 50-file cutoff; the API report retains the complete file map if the published body must be shortened. GitHub inline COMMENT reviews use validated added lines. Their identity includes repository, PR, head SHA and a digest of path/line/evidence. Retrying reuses owned comments instead of blindly adding them. A previous finding no longer retained on the same revision is labeled accordingly in its existing thread. Automatic resolved/newly-missed classification across different revisions is not implemented.
 
-`MCP PR review` starts in progress and passes only for a complete/current/enumerated report with all files analyzed or excluded by policy, no errors or rejected findings, completed candidate verification when enabled, and no HIGH/CRITICAL findings. The summary comment and check output show refuted and withheld candidate counts separately from incomplete file coverage. LOW/MEDIUM findings are recommendations. Partial/outdated results and unexpected execution/publication failures cannot grant a passing check. A succeeded queue job can still have a failed check when it contains HIGH/CRITICAL findings: queue success describes completed processing, not merge approval.
+When `GITHUB_CHECKS_ENABLED=true` (disabled in the local deployment), `MCP PR review` starts in progress and concludes `success` only for a complete/current/enumerated report with all files analyzed or excluded by policy, no errors or rejected findings, completed candidate verification when enabled, and no HIGH/CRITICAL findings. Every other outcome, including unexpected execution/publication failures, concludes `neutral` (advisory; GitHub treats it as passing) unless `REVIEW_CHECK_BLOCKING=true` restores `failure`. Inline reviews always use the `COMMENT` event, so the bot never requests changes. The summary comment and check output show refuted and withheld candidate counts separately from incomplete file coverage.
 
 Checks require the GitHub App and installation to grant Checks write. Merge enforcement additionally requires the destination branch rule to require this check from the App, preserving existing checks such as `security`. Creating a check alone does not configure branch protection. A configuration-only neutral registration check on a destination commit is distinct from the real review check on a PR head. No component merges a PR.
 
