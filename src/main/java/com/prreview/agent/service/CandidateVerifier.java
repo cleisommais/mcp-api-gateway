@@ -145,7 +145,7 @@ context. Return an empty requests array when nothing more is needed.
     }
 
     void setPublicationGate(String gate) {
-        if (!Set.of("agreement", "evidence").contains(gate))
+        if (!Set.of("agreement", "evidence", "recall").contains(gate))
             throw new IllegalArgumentException("Unknown publication gate");
         publicationGate = gate;
     }
@@ -605,7 +605,7 @@ findings array is valid.
                     }
                 }
             }
-            if (judged.isEmpty())
+            if (judged.isEmpty() && !recall())
                 throw new IllegalArgumentException(failure == null ? "Missing verifier decisions" : failure);
             var supported = new ArrayList<Object>();
             var refuted = new ArrayList<Object>();
@@ -617,6 +617,12 @@ findings array is valid.
             for (int index = 0; index < candidates.size(); index++) {
                 var candidate = Json.map(candidates.get(index));
                 var judgment = judged.get(index);
+                if (judgment == null && recall()) {
+                    supported.add(candidates.get(index));
+                    evidenceChecks.add(Map.of("index", index, "status", "verifier-decision-unavailable",
+                            "outcome", "published-unverified"));
+                    continue;
+                }
                 if (judgment == null) {
                     // A missing judgment is a technical failure for this candidate only.
                     incomplete = true;
@@ -677,9 +683,23 @@ findings array is valid.
             incomplete = true;
             throw interrupted;
         } catch (Exception error) {
+            record.put("failure", error.getClass().getSimpleName());
+            if (recall()) {
+                // The verifier is only a filter here: its failure must not drop validated primary candidates.
+                record.put("status", "published-unverified");
+                record.put("failureDetail", error.getMessage() == null || error.getMessage().length() > 200
+                        ? "Verifier response or pinned context could not be validated." : error.getMessage());
+                var evidenceChecks = new ArrayList<Object>();
+                for (int index = 0; index < candidates.size(); index++)
+                    evidenceChecks.add(Map.of("index", index, "status", "verification-failed",
+                            "outcome", "published-unverified"));
+                record.put("evidenceChecks", evidenceChecks);
+                var published = new LinkedHashMap<>(output);
+                published.put("findings", new ArrayList<Object>(candidates));
+                return generation(published, usage);
+            }
             incomplete = true;
             record.put("status", "verification-failed");
-            record.put("failure", error.getClass().getSimpleName());
             if (error instanceof CandidateContext.ContextBudgetExceeded)
                 record.put("failureDetail", "context-budget-exceeded; original context preserved");
             if (error instanceof IllegalArgumentException && error.getMessage() != null && error.getMessage().length() <= 200)
@@ -873,6 +893,11 @@ If you cannot establish a verdict with such evidence, return uncertain.
         if (outcome.equals("unresolved")
                 && !Set.of("candidate-context-unavailable", "pinned-evidence-unavailable").contains(evidenceStatus))
             outcome = "withheld-unproven";
+        // Recall gate: only a verified counterproof suppresses a candidate; everything else is published.
+        if (recall() && !outcome.equals("published") && !outcome.equals("refuted")) {
+            eligible = true;
+            outcome = "published-unverified";
+        }
         evidenceCheck.put("outcome", outcome);
         // Only a supported verdict rejected for its citations is retried; judgments are never re-asked.
         boolean citationRetry = !eligible && verdict.equals("supported") && Set.of("runtime-evidence-unverified",
@@ -929,8 +954,12 @@ If you cannot establish a verdict with such evidence, return uncertain.
                 "claim", Json.text(finding, "claim"));
     }
 
+    private boolean recall() {
+        return publicationGate.equals("recall");
+    }
+
     static final Set<String> TERMINAL_BATCHES =
-            Set.of("supported", "resolved", "no-candidates; verifier not called");
+            Set.of("supported", "resolved", "published-unverified", "no-candidates; verifier not called");
 
     void annotate(Map<String, Object> report) throws Exception {
         if (report.get("promptVersion") instanceof String version
@@ -938,13 +967,17 @@ If you cannot establish a verdict with such evidence, return uncertain.
             report.put("promptVersion", version + "+" + PRIMARY_CLASSIFICATION_VERSION);
         var refutedCandidates = new ArrayList<Object>();
         var withheldCandidates = new ArrayList<Object>();
-        int published = 0, unverified = 0;
+        int published = 0, publishedUnverified = 0, unverified = 0;
         for (var batch : batches) {
             refutedCandidates.addAll(Json.list(batch.getOrDefault("refuted", List.of())));
             withheldCandidates.addAll(Json.list(batch.getOrDefault("withheld", List.of())));
             for (Object value : Json.list(batch.getOrDefault("evidenceChecks", List.of()))) {
                 String outcome = String.valueOf(Json.map(value).get("outcome"));
                 if (outcome.equals("published")) published++;
+                if (outcome.equals("published-unverified")) {
+                    published++;
+                    publishedUnverified++;
+                }
             }
             if (!batch.containsKey("evidenceChecks"))
                 unverified += Json.list(batch.getOrDefault("primaryFindings", List.of())).size();
@@ -953,7 +986,8 @@ If you cannot establish a verdict with such evidence, return uncertain.
         }
         report.put("refutedCandidates", refutedCandidates);
         report.put("withheldCandidates", withheldCandidates);
-        report.put("candidateOutcomes", Map.of("published", published, "refuted", refutedCandidates.size(),
+        report.put("candidateOutcomes", Map.of("published", published, "publishedUnverified", publishedUnverified,
+                "refuted", refutedCandidates.size(),
                 "withheldUnproven", withheldCandidates.size(), "notVerified", unverified));
         report.put(
                 "verification",
@@ -962,6 +996,7 @@ If you cannot establish a verdict with such evidence, return uncertain.
                         "promptVersion", VERIFIER_PROMPT_VERSION,
                         "contractVersion", VERIFICATION_CONTRACT_VERSION,
                         "decisionPolicy", "hosted-reviewer-v1",
+                        "publicationGate", publicationGate,
                         "scope",
                         "primary candidates only; cannot discover missed defects or prove"
                                 + " correctness",

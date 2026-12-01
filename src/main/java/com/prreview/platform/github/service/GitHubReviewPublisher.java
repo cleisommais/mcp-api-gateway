@@ -160,7 +160,10 @@ public final class GitHubReviewPublisher {
                 .filter(entry -> "excluded".equals(entry.get("status"))).count();
         if (report.get("candidateOutcomes") instanceof Map<?, ?> rawOutcomes) {
             var outcomes = Json.map(rawOutcomes);
-            result.append("Candidate outcomes: **").append(outcomes.get("published")).append(" published**, ")
+            result.append("Candidate outcomes: **").append(outcomes.get("published")).append(" published**");
+            if (outcomes.get("publishedUnverified") instanceof Number unverified && unverified.intValue() > 0)
+                result.append(" (").append(unverified).append(" not confirmed by the verifier; may be false positives)");
+            result.append(", ")
                     .append(outcomes.get("refuted")).append(" refuted and ")
                     .append(outcomes.getOrDefault("withheldUnproven", 0))
                     .append(" withheld as unproven (not posted, as low-confidence comments are). Files: **")

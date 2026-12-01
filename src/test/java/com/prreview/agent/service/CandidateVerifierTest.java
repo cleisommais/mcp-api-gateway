@@ -412,7 +412,8 @@ public class CandidateVerifierTest {
         var refuted = Json.list(report.get("refutedCandidates"));
         assertEquals(1, refuted.size());
         assertEquals(finding.get("claim"), Json.map(refuted.getFirst()).get("claim"));
-        assertEquals(Map.of("published", 0, "refuted", 1, "withheldUnproven", 0, "notVerified", 0),
+        assertEquals(Map.of("published", 0, "publishedUnverified", 0, "refuted", 1, "withheldUnproven", 0,
+                "notVerified", 0),
                 report.get("candidateOutcomes"));
         assertEquals("candidate-checks-complete", Json.map(report.get("verification")).get("status"));
         assertEquals("success", com.prreview.platform.github.service.GitHubCheckPublisher.conclusion(report));
@@ -571,6 +572,33 @@ public class CandidateVerifierTest {
             assertEquals(1, Json.list(report.get("withheldCandidates")).size());
             assertEquals("complete", report.get("status"));
         }
+    }
+
+    @Test
+    void recallGatePublishesUnprovenCandidatesAndSurvivesVerifierFailure() throws Exception {
+        var uncertain = new CandidateVerifier(model(primary(List.of(finding))), model(decision("uncertain")), 3096);
+        uncertain.setPublicationGate("recall");
+        var report = run(uncertain);
+        assertEquals(1, Json.list(report.get("findings")).size());
+        assertTrue(Json.list(report.get("withheldCandidates")).isEmpty());
+        assertEquals(1, Json.map(report.get("candidateOutcomes")).get("publishedUnverified"));
+        assertEquals("complete", report.get("status"));
+
+        var failing = new ReviewModel() {
+            @Override public String name() { return "failing"; }
+            @Override public ModelGeneration generate(String system, String input, Map<String, Object> schema)
+                    throws Exception {
+                throw new java.io.IOException("verifier unavailable");
+            }
+        };
+        var broken = new CandidateVerifier(model(primary(List.of(finding))), failing, 3096);
+        broken.setPublicationGate("recall");
+        report = run(broken);
+        assertEquals(1, Json.list(report.get("findings")).size());
+        assertEquals("complete", report.get("status"));
+
+        var strict = new CandidateVerifier(model(primary(List.of(finding))), failing, 3096);
+        assertTrue(Json.list(run(strict).get("findings")).isEmpty());
     }
 
     @Test
