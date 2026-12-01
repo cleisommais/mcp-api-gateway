@@ -81,6 +81,8 @@ public final class GitHubCheckPublisher {
                 && !"candidate-checks-complete".equals(verification.get("status"))) return "failure";
         for (Object item : Json.list(report.get("findings")))
             if (List.of("HIGH", "CRITICAL").contains(Json.map(item).get("severity"))) return "failure";
+        for (Object item : Json.list(report.getOrDefault("unanchoredCandidates", List.of())))
+            if (List.of("HIGH", "CRITICAL").contains(Json.map(item).get("severity"))) return "failure";
         return "success";
     }
 

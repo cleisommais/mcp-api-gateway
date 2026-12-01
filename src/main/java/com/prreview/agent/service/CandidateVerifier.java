@@ -309,7 +309,10 @@ other for other claims, or uncertain if unclear. Both classifications are requir
                     retry.put("failure", failure.getClass().getSimpleName());
                     unrecovered = rejected;
                 }
-                if (!unrecovered.isEmpty()) {
+                if (!unrecovered.isEmpty() && recall()) {
+                    // No diff line can anchor an inline comment, so the claim is published in the PR summary.
+                    record.put("unanchoredCandidates", unrecovered.stream().map(CandidateVerifier::rejection).toList());
+                } else if (!unrecovered.isEmpty()) {
                     // The lost candidates keep their files partial even when other candidates are published.
                     incomplete = true;
                     record.put("unrecoveredCandidates", unrecovered.stream().map(CandidateVerifier::rejection).toList());
@@ -331,7 +334,8 @@ other for other claims, or uncertain if unclear. Both classifications are requir
                 return withheld(base, "Primary evidence validation failed; candidates withheld pending further analysis.",
                         "Changes reviewed; primary candidate evidence requires further analysis.", usage);
             }
-            record.put("status", "no-candidates; verifier not called");
+            record.put("status", record.containsKey("unanchoredCandidates")
+                    ? "published-unanchored" : "no-candidates; verifier not called");
             var clean = new LinkedHashMap<>(base);
             clean.put("findings", List.of());
             return generation(clean, usage);
@@ -381,6 +385,11 @@ other for other claims, or uncertain if unclear. Both classifications are requir
         result.put("line", finding.get("line"));
         result.put("status", item.get("status"));
         result.put("detail", item.get("detail"));
+        if (finding.get("severity") instanceof String severity
+                && List.of("CRITICAL", "HIGH", "MEDIUM", "LOW").contains(severity))
+            result.put("severity", severity);
+        if (finding.get("claim") instanceof String claim && !claim.isBlank())
+            result.put("claim", claim.length() > 500 ? claim.substring(0, 500) : claim);
         return result;
     }
 
@@ -959,7 +968,8 @@ If you cannot establish a verdict with such evidence, return uncertain.
     }
 
     static final Set<String> TERMINAL_BATCHES =
-            Set.of("supported", "resolved", "published-unverified", "no-candidates; verifier not called");
+            Set.of("supported", "resolved", "published-unverified", "published-unanchored",
+                    "no-candidates; verifier not called");
 
     void annotate(Map<String, Object> report) throws Exception {
         if (report.get("promptVersion") instanceof String version
@@ -967,8 +977,10 @@ If you cannot establish a verdict with such evidence, return uncertain.
             report.put("promptVersion", version + "+" + PRIMARY_CLASSIFICATION_VERSION);
         var refutedCandidates = new ArrayList<Object>();
         var withheldCandidates = new ArrayList<Object>();
+        var unanchoredCandidates = new ArrayList<Object>();
         int published = 0, publishedUnverified = 0, unverified = 0;
         for (var batch : batches) {
+            unanchoredCandidates.addAll(Json.list(batch.getOrDefault("unanchoredCandidates", List.of())));
             refutedCandidates.addAll(Json.list(batch.getOrDefault("refuted", List.of())));
             withheldCandidates.addAll(Json.list(batch.getOrDefault("withheld", List.of())));
             for (Object value : Json.list(batch.getOrDefault("evidenceChecks", List.of()))) {
@@ -986,8 +998,9 @@ If you cannot establish a verdict with such evidence, return uncertain.
         }
         report.put("refutedCandidates", refutedCandidates);
         report.put("withheldCandidates", withheldCandidates);
+        report.put("unanchoredCandidates", unanchoredCandidates);
         report.put("candidateOutcomes", Map.of("published", published, "publishedUnverified", publishedUnverified,
-                "refuted", refutedCandidates.size(),
+                "publishedUnanchored", unanchoredCandidates.size(), "refuted", refutedCandidates.size(),
                 "withheldUnproven", withheldCandidates.size(), "notVerified", unverified));
         report.put(
                 "verification",

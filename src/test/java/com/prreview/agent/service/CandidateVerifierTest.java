@@ -412,8 +412,8 @@ public class CandidateVerifierTest {
         var refuted = Json.list(report.get("refutedCandidates"));
         assertEquals(1, refuted.size());
         assertEquals(finding.get("claim"), Json.map(refuted.getFirst()).get("claim"));
-        assertEquals(Map.of("published", 0, "publishedUnverified", 0, "refuted", 1, "withheldUnproven", 0,
-                "notVerified", 0),
+        assertEquals(Map.of("published", 0, "publishedUnverified", 0, "publishedUnanchored", 0, "refuted", 1,
+                "withheldUnproven", 0, "notVerified", 0),
                 report.get("candidateOutcomes"));
         assertEquals("candidate-checks-complete", Json.map(report.get("verification")).get("status"));
         assertEquals("success", com.prreview.platform.github.service.GitHubCheckPublisher.conclusion(report));
@@ -599,6 +599,24 @@ public class CandidateVerifierTest {
 
         var strict = new CandidateVerifier(model(primary(List.of(finding))), failing, 3096);
         assertTrue(Json.list(run(strict).get("findings")).isEmpty());
+
+        // A claim whose quotation never matches the diff is listed in the summary instead of being lost.
+        var invalid = new java.util.LinkedHashMap<>(finding);
+        invalid.put("evidence", "not in the patch();");
+        var unanchored = new CandidateVerifier(model(primary(List.of(invalid))), failing, 3096);
+        unanchored.setPublicationGate("recall");
+        report = run(unanchored);
+        assertEquals("complete", report.get("status"));
+        var listed = Json.list(report.get("unanchoredCandidates"));
+        assertEquals(1, listed.size());
+        assertEquals(finding.get("claim"), Json.map(listed.getFirst()).get("claim"));
+        assertEquals("HIGH", Json.map(listed.getFirst()).get("severity"));
+        var checkReport = new java.util.LinkedHashMap<>(report);
+        checkReport.put("current", true);
+        assertEquals("failure", com.prreview.platform.github.service.GitHubCheckPublisher.conclusion(checkReport));
+        String body = com.prreview.platform.github.service.GitHubReviewPublisher.summary("b".repeat(40), report, "");
+        assertTrue(body.contains("Findings without a verified diff line (1)"));
+        assertTrue(body.contains("Changes recommended"));
     }
 
     @Test

@@ -163,6 +163,8 @@ public final class GitHubReviewPublisher {
             result.append("Candidate outcomes: **").append(outcomes.get("published")).append(" published**");
             if (outcomes.get("publishedUnverified") instanceof Number unverified && unverified.intValue() > 0)
                 result.append(" (").append(unverified).append(" not confirmed by the verifier; may be false positives)");
+            if (outcomes.get("publishedUnanchored") instanceof Number loose && loose.intValue() > 0)
+                result.append(", ").append(loose).append(" listed without a verified diff line");
             result.append(", ")
                     .append(outcomes.get("refuted")).append(" refuted and ")
                     .append(outcomes.getOrDefault("withheldUnproven", 0))
@@ -171,6 +173,7 @@ public final class GitHubReviewPublisher {
                     .append(excludedFiles).append(" excluded by policy.\n\n");
         }
         var findings = Json.list(report.get("findings"));
+        var unanchored = Json.list(report.getOrDefault("unanchoredCandidates", List.of()));
         long pending =
                 Json.list(report.get("coverage")).stream()
                         .map(Json::map)
@@ -183,7 +186,8 @@ public final class GitHubReviewPublisher {
                 && Boolean.TRUE.equals(report.get("current"))
                 && Boolean.TRUE.equals(report.get("enumerationComplete")) && pending == 0;
         result.append("### ").append(!complete ? "🔵 Needs a closer look"
-                : findings.isEmpty() ? "🟢 No validated issues found" : "🟡 Changes recommended").append("\n\n");
+                : findings.isEmpty() && unanchored.isEmpty() ? "🟢 No validated issues found"
+                : "🟡 Changes recommended").append("\n\n");
         if (report.get("overallSeverity") instanceof String severity)
             result.append("**Highest reported severity: ").append(escape(severity)).append("**")
                     .append(complete ? ".\n\n" : " (review coverage is incomplete).\n\n");
@@ -208,7 +212,7 @@ public final class GitHubReviewPublisher {
                     .collect(java.util.stream.Collectors.joining(", "))).append(".\n\n");
             result.append("#### Findings\n\n");
         }
-        if (findings.isEmpty()) {
+        if (findings.isEmpty() && unanchored.isEmpty()) {
             result.append(
                     complete
                             ? "No validated issues found in the current PR revision.\n"
@@ -240,6 +244,23 @@ public final class GitHubReviewPublisher {
                 break;
             }
             result.append(text);
+        }
+        if (!unanchored.isEmpty()) {
+            result.append("\n#### Findings without a verified diff line (").append(unanchored.size()).append(")\n\n")
+                    .append("The model reported these issues, but its quoted code did not match the diff, so they")
+                    .append(" cannot be posted inline. They are unverified and may be false positives.\n\n");
+            for (Object item : unanchored) {
+                if (result.length() > 54_000) {
+                    result.append("- Additional unanchored findings are listed in the saved report.\n");
+                    break;
+                }
+                var candidate = Json.map(item);
+                result.append("- **").append(escape(String.valueOf(candidate.getOrDefault("severity", "UNRATED"))))
+                        .append("** ").append(escape(clip(String.valueOf(candidate.get("file")), 200))).append(':')
+                        .append(candidate.get("line")).append(" - ")
+                        .append(escape(clip(String.valueOf(candidate.getOrDefault("claim", "claim unavailable")), 500)))
+                        .append('\n');
+            }
         }
         result.append("\nFiles requiring further analysis: ")
                 .append(pending)
