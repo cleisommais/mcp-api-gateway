@@ -122,6 +122,10 @@ class GitHubExcerptTest {
             assertEquals(3, found.snippets().get(1).line());
             assertEquals(2, found.filesSearched());
             assertFalse(found.complete());
+            assertEquals(3, found.scope().excludedFileCount());
+            assertTrue(found.scope().excludedFiles().stream().anyMatch(entry -> entry.reason().equals("search-policy")));
+            assertTrue(found.scope().excludedFiles().stream().anyMatch(entry -> entry.reason().equals("invalid-utf8")));
+            assertTrue(found.scope().excludedFiles().stream().anyMatch(entry -> entry.reason().equals("blob-unavailable-or-invalid")));
             assertTrue(requests.stream().noneMatch(path -> path.contains("/contents/")));
             long blobReads = requests.stream().filter(path -> path.contains("/git/blobs/")).count();
             source.searchTreeAtCommit(HEAD, List.of("caller"));

@@ -1,5 +1,9 @@
 # Architecture
 
+## Phase 1 source changes
+
+The [Phase 1 remediation report](docs/phase1-remediation.md) describes the December 2 deterministic fixes. The application still controls the same pinned, bounded review sequence. New wrappers expose their composed request budgets to the planner; preflight refusals can trigger bounded patch resegmentation. HTTP deadlines now include complete bounded response bodies and cancellation. Every parsed primary candidate has a stable application identity and an explicit final disposition, including omitted repairs. Pinned tree search adds scope/exclusion diagnostics and uses the existing `complete` field conservatively for repository-wide coverage. Tool names, inputs, pinning checks, webhook admission, queue persistence and publication fencing are preserved. These changes do not introduce context retrieval before discovery or an independent discovery pipeline, and have not been deployed.
+
 A component-oriented, layered Java backend. Controllers translate HTTP to DTOs, services run workflows, repositories own SQL, and platform clients own external API calls. There is no view layer. The neutral `com.prreview` namespace describes the application rather than an author or implementation milestone. One image runs three separate Java processes.
 
 ## Delivered requirements

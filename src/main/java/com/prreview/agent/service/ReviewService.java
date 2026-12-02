@@ -80,7 +80,7 @@ public final class ReviewService implements AutoCloseable {
         int seconds = integer("REVIEW_TOTAL_SECONDS", 3600, 1, 7200);
         deadline = System.nanoTime() + TimeUnit.SECONDS.toNanos(seconds);
         context = integer("OLLAMA_CONTEXT_LENGTH", 16384, 4096, 32768);
-        output = integer("REVIEW_OUTPUT_TOKENS", 4096, 128, 4096);
+        output = integer("REVIEW_OUTPUT_TOKENS", 4096, 128, 16384);
         // Validate both roles before any model metadata/inference request is sent.
         for (String role :
                 mode.equals("verified")
@@ -121,7 +121,7 @@ public final class ReviewService implements AutoCloseable {
             primary = discoveryReviewer;
         } else discoveryReviewer = null;
         if (mode.equals("verified")) {
-            int verifierOutput = integer("VERIFIER_OUTPUT_TOKENS", 1536, 128, 4096);
+            int verifierOutput = integer("VERIFIER_OUTPUT_TOKENS", 1536, 128, 16384);
             verified =
                     new CandidateVerifier(
                             primary,
@@ -133,9 +133,11 @@ public final class ReviewService implements AutoCloseable {
                 // Lookup planning needs no reasoning budget and reuses the resident verifier weights.
                 var planner = new OllamaModelClient(
                         URI.create(value("OLLAMA_BASE_URL", "http://localhost:11435/")),
-                        value("VERIFIER_MODEL", "qwen3:14b"), 32768,
+                        value("VERIFIER_MODEL", "qwen3:14b"), runtimeContext(),
                         Duration.ofSeconds(integer("REVIEW_TIMEOUT_SECONDS", 180, 1, 600)),
-                        OllamaModelClient.parseThinking("false"), 768);
+                        OllamaModelClient.parseThinking(value("INVESTIGATOR_THINK", "false")), integer("INVESTIGATOR_OUTPUT_TOKENS", 768, 128,
+                                integer("OLLAMA_MAX_OUTPUT_TOKENS", 16384, 128, 16384)));
+                planner.deadline(deadline).schemaInPrompt(booleanValue("OLLAMA_SCHEMA_IN_PROMPT", false));
                 providers.add(Map.of("role", "investigator", "provider", "ollama", "metadata", planner.metadata()));
                 investigator = new JsonRetryModel(limited(planner, "investigator", "ollama"), "investigator", jsonRetries);
             }
@@ -174,23 +176,25 @@ public final class ReviewService implements AutoCloseable {
             throws Exception {
         String provider = value(verifier ? "VERIFIER_PROVIDER" : "MODEL_PROVIDER", "ollama");
         String role = discovery ? "discovery" : overview ? "overview" : verifier ? "verifier" : retry ? "clean-audit-retry" : audit ? "clean-audit" : "primary";
+        int maxOutput = integer(provider.equals("ollama") ? "OLLAMA_MAX_OUTPUT_TOKENS" : "OPENAI_MAX_OUTPUT_TOKENS", 16384, 128, 16384);
         int seconds = integer("REVIEW_TIMEOUT_SECONDS", 180, 1, 600);
-        int roleOutput = verifier ? integer("VERIFIER_OUTPUT_TOKENS", 1536, 128, 4096) : output;
+        int roleOutput = verifier ? integer("VERIFIER_OUTPUT_TOKENS", 1536, 128, 16384) : output;
+        if (overview) roleOutput = integer("OVERVIEW_OUTPUT_TOKENS", output, 128, 16384);
+        if (discovery) roleOutput = integer("DISCOVERY_OUTPUT_TOKENS", output, 128, 16384);
         int roleContext = context;
         if (overview) roleContext = 32768;
-        if (audit && provider.equals("ollama")) {
+        if (audit) {
             roleOutput = integer("CLEAN_AUDIT_OUTPUT_TOKENS", 8192, 128, 16384);
             roleContext = integer("CLEAN_AUDIT_CONTEXT_LENGTH", 32768, 4096, 32768);
-            if (roleContext - roleOutput < context - output + 1024)
-                throw new IllegalArgumentException(
-                        "Clean audit context must preserve primary input capacity and reserve its"
-                                + " output plus 1024 tokens for audit instructions");
+            // The composed request-fit contract reserves actual audit instructions/output, including recovery.
         }
+        if (roleOutput > maxOutput) throw new IllegalArgumentException("Role output exceeds configured model output limit: " + role);
+        if (retry) roleOutput = Math.max(roleOutput, integer("RECOVERY_OUTPUT_TOKENS", Math.min(maxOutput, roleOutput * 2), 128, maxOutput));
         ReviewModel delegate;
         if (provider.equals("ollama")) {
             // Ollama reloads a runner when num_ctx changes. Keep one resident context for
             // primary/audit/overview; ReviewEngine still enforces the smaller planned input budget.
-            roleContext = 32768;
+            roleContext = runtimeContext();
             var local =
                     new OllamaModelClient(
                             URI.create(value("OLLAMA_BASE_URL", "http://localhost:11435/")),
@@ -200,12 +204,13 @@ public final class ReviewService implements AutoCloseable {
                             roleContext,
                             Duration.ofSeconds(seconds),
                             OllamaModelClient.parseThinking(
-                                    retry || overview ? "low" : value(
+                                    retry ? value("CLEAN_AUDIT_RETRY_THINK", "low") : overview ? value("OVERVIEW_THINK", "low") : discovery ? value("DISCOVERY_THINK", value("OLLAMA_THINK", "medium")) : value(
                                             verifier
                                                     ? "VERIFIER_THINK"
                                                     : audit ? "CLEAN_AUDIT_THINK" : "OLLAMA_THINK",
                                             verifier ? "false" : "medium")),
                             roleOutput);
+            local.schemaInPrompt(booleanValue("OLLAMA_SCHEMA_IN_PROMPT", false)).deadline(deadline);
             providers.add(Map.of("role", role, "provider", provider, "metadata", local.metadata()));
             delegate = local;
         } else {
@@ -239,8 +244,9 @@ public final class ReviewService implements AutoCloseable {
             // Reasoning that exhausts the output budget gets exactly one non-reasoning attempt.
             var plain = new OllamaModelClient(
                     URI.create(value("OLLAMA_BASE_URL", "http://localhost:11435/")),
-                    value("VERIFIER_MODEL", "qwen3:14b"), 32768, Duration.ofSeconds(seconds),
-                    OllamaModelClient.parseThinking("false"), roleOutput);
+                    value("VERIFIER_MODEL", "qwen3:14b"), runtimeContext(), Duration.ofSeconds(seconds),
+                    OllamaModelClient.parseThinking("false"), Math.max(roleOutput, integer("RECOVERY_OUTPUT_TOKENS", Math.min(maxOutput, roleOutput * 2), 128, maxOutput)));
+            plain.schemaInPrompt(booleanValue("OLLAMA_SCHEMA_IN_PROMPT", false)).deadline(deadline);
             providers.add(Map.of("role", "verifier-no-think-retry", "provider", provider, "metadata", plain.metadata()));
             var reasoning = new JsonRetryModel(bounded, role, jsonRetries);
             var fallback = new JsonRetryModel(limited(plain, "verifier-no-think-retry", provider),
@@ -254,7 +260,7 @@ public final class ReviewService implements AutoCloseable {
                 @Override
                 public InputBudget inputBudget(String system, String input, Map<String, Object> schema)
                         throws Exception {
-                    return reasoning.inputBudget(system, input, schema);
+                    return ReviewModel.restrictive(reasoning.inputBudget(system, input, schema), fallback.inputBudget(system, input, schema));
                 }
 
                 @Override
@@ -267,6 +273,17 @@ public final class ReviewService implements AutoCloseable {
                     }
                 }
             };
+        }
+        // Audits with an explicit lower-thinking model are recovered by CleanReviewAuditor itself.
+        boolean auditHasFallback = audit && !retry && provider.equals("ollama")
+                && !value("CLEAN_AUDIT_THINK", "medium").equals("low");
+        if (!retry && !auditHasFallback) {
+            int recoveredOutput = Math.max(roleOutput, integer("RECOVERY_OUTPUT_TOKENS", Math.min(maxOutput, roleOutput * 2), 128, maxOutput));
+            ReviewModel recovered = delegate instanceof OllamaModelClient local
+                    ? local.withOutputTokens(recoveredOutput) : ((OpenAiModelClient) delegate).withOutputTokens(recoveredOutput);
+            if (recovered instanceof OpenAiModelClient remote)
+                providers.add(Map.of("role", role + "-length-retry", "provider", provider, "metadata", remote.metadata()));
+            bounded = new GenerationRecoveryModel(bounded, limited(recovered, role + "-length-retry", provider));
         }
         return overview ? bounded : new JsonRetryModel(bounded, role, jsonRetries);
     }
@@ -289,7 +306,7 @@ public final class ReviewService implements AutoCloseable {
                     throws Exception {
                 var inputBudget = delegate.inputBudget(system, input, schema);
                 if (inputBudget != null && !inputBudget.fits())
-                    throw new IOException("Model request exceeds the conservative context budget; request not sent");
+                    throw new ReviewModel.RequestTooLarge();
                 long remaining = deadline - System.nanoTime();
                 if (calls >= maxCalls || remaining <= 0)
                     throw new IOException(
@@ -540,6 +557,16 @@ Never include reasoning, internal channel markers, control tokens, or commentary
 
     private String value(String key, String fallback) {
         return env.getOrDefault(key, fallback);
+    }
+
+    private boolean booleanValue(String key, boolean fallback) {
+        String raw = value(key, String.valueOf(fallback));
+        if (!List.of("true", "false").contains(raw)) throw new IllegalArgumentException("Invalid " + key);
+        return Boolean.parseBoolean(raw);
+    }
+
+    private int runtimeContext() {
+        return integer("OLLAMA_RUNTIME_CONTEXT_LENGTH", integer("CLEAN_AUDIT_CONTEXT_LENGTH", 32768, 4096, 32768), 4096, 32768);
     }
 
     private int integer(String key, int fallback, int min, int max) {

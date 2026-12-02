@@ -218,6 +218,7 @@ public final class GitHubChangeSource {
 
     private java.util.SortedMap<String, List<String>> treeIndex;
     private boolean treeComplete;
+    private com.prreview.domain.model.PinnedTreeMatches.SearchScope treeScope;
 
     /** Searches text blobs of the pinned head tree; every indexed blob is size and SHA-1 verified. */
     public com.prreview.domain.model.PinnedTreeMatches searchTreeAtCommit(String sha, List<String> literals)
@@ -226,13 +227,14 @@ public final class GitHubChangeSource {
         if (pinned == null || !pinned.headSha().equals(sha))
             throw new IllegalArgumentException("Tree search requires the pinned head");
         if (treeIndex == null) loadTreeIndex(sha);
-        return com.prreview.domain.model.PinnedTreeMatches.search(sha, literals, treeIndex, treeComplete);
+        return com.prreview.domain.model.PinnedTreeMatches.search(sha, literals, treeIndex, treeComplete, treeScope);
     }
 
     private void loadTreeIndex(String sha) throws Exception {
         var tree = Json.map(get("repos/" + pinned.headRepository() + "/git/trees/" + sha + "?recursive=1"));
         boolean complete = !Boolean.TRUE.equals(tree.get("truncated"));
         var index = new java.util.TreeMap<String, List<String>>();
+        var exclusions = new ArrayList<com.prreview.domain.model.PinnedTreeMatches.Exclusion>();
         long total = 0;
         for (Object value : Json.list(tree.get("tree"))) {
             var entry = Json.map(value);
@@ -242,10 +244,15 @@ public final class GitHubChangeSource {
                 continue;
             long size = ((Number) entry.get("size")).longValue();
             // Binary assets and files above the read limit are outside the search scope by policy.
-            if (size > 128_000 || !com.prreview.domain.model.PinnedTreeMatches.searchable(path)) continue;
+            if (size > 128_000 || !com.prreview.domain.model.PinnedTreeMatches.searchable(path)) {
+                exclusions.add(new com.prreview.domain.model.PinnedTreeMatches.Exclusion(path,
+                        size > 128_000 ? "file-size-limit" : "search-policy"));
+                continue;
+            }
             if (index.size() >= 600 || total + size > 16_000_000) {
                 complete = false;
-                break;
+                exclusions.add(new com.prreview.domain.model.PinnedTreeMatches.Exclusion(path, "index-budget"));
+                continue;
             }
             try {
                 var data = Json.map(get("repos/" + pinned.headRepository() + "/git/blobs/" + blob));
@@ -260,20 +267,26 @@ public final class GitHubChangeSource {
                         .onMalformedInput(java.nio.charset.CodingErrorAction.REPORT)
                         .onUnmappableCharacter(java.nio.charset.CodingErrorAction.REPORT)
                         .decode(java.nio.ByteBuffer.wrap(content)).toString();
-                if (text.indexOf('\0') >= 0) continue;
+                if (text.indexOf('\0') >= 0) {
+                    exclusions.add(new com.prreview.domain.model.PinnedTreeMatches.Exclusion(path, "binary-content"));
+                    continue;
+                }
                 var lines = new ArrayList<String>();
                 for (String line : text.split("\n", -1))
                     lines.add(line.endsWith("\r") ? line.substring(0, line.length() - 1) : line);
                 index.put(path, List.copyOf(lines));
                 total += size;
             } catch (java.nio.charset.CharacterCodingException binary) {
-                // Not text; outside the search scope.
+                exclusions.add(new com.prreview.domain.model.PinnedTreeMatches.Exclusion(path, "invalid-utf8"));
             } catch (Exception unavailable) {
                 complete = false;
+                exclusions.add(new com.prreview.domain.model.PinnedTreeMatches.Exclusion(path, "blob-unavailable-or-invalid"));
             }
         }
         treeIndex = java.util.Collections.unmodifiableSortedMap(index);
-        treeComplete = complete;
+        treeComplete = complete && exclusions.isEmpty();
+        treeScope = new com.prreview.domain.model.PinnedTreeMatches.SearchScope(complete,
+                exclusions.size(), List.copyOf(exclusions.subList(0, Math.min(100, exclusions.size()))), exclusions.size() > 100);
     }
 
     @FunctionalInterface

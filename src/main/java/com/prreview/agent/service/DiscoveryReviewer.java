@@ -70,6 +70,10 @@ Return the original review schema, including the claim classifications requested
 
     @Override public String name() { return primary.name(); }
 
+    @Override public InputBudget inputBudget(String system, String input, Map<String, Object> schema) throws Exception {
+        return primary.inputBudget(system, input, schema);
+    }
+
     @Override public ModelGeneration generate(String system, String context, Map<String, Object> schema)
             throws Exception {
         if (contextReader == null) throw new IllegalStateException("Pinned discovery context is unavailable");

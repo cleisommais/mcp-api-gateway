@@ -1,5 +1,7 @@
 # PR Review Agent
 
+The local source includes [Phase 1 deterministic remediation](docs/phase1-remediation.md) for the December 2 audit: candidate lifecycle preservation, model-compatible thinking controls, composed request budgeting and bounded recovery, complete HTTP body deadlines, and conservative search completeness. These source changes have **not been deployed**. The running-image results below describe the prior deployment, not validation of the new source's semantic review quality.
+
 Java 21 service that reviews GitHub and Bitbucket Cloud pull requests and GitLab merge requests, then publishes a summary comment with file, line and severity. Saved reports include exact code evidence. PostgreSQL holds the queue; Ollama runs inference locally. [Architecture](architecture.md) covers requirements, security, code entrypoints and the database. [open-api.yaml](open-api.yaml) defines the HTTP contract.
 
 ## Current validation and rollout

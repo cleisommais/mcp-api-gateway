@@ -15,7 +15,7 @@ import java.util.Map;
 
 /** Direct native inference API; MCP is used separately for repository tools. */
 public final class OllamaModelClient implements ReviewModel {
-    public static final class IncompleteGeneration extends IOException {
+    public static final class IncompleteGeneration extends ReviewModel.IncompleteGeneration {
         public final long durationMillis, promptTokens, outputTokens;
         public final Long loadMillis;
 
@@ -34,8 +34,11 @@ public final class OllamaModelClient implements ReviewModel {
     private final String model;
     private final int context;
     private final Duration timeout;
-    private final Object thinking;
+    private Object thinking;
+    private final Object requestedThinking;
     private final int outputTokens;
+    private boolean schemaInPrompt = true;
+    private long deadlineNanos = Long.MAX_VALUE;
 
     public OllamaModelClient(URI base, String model, int context, Duration timeout) {
         this(base, model, context, timeout, false, 1536);
@@ -58,6 +61,7 @@ public final class OllamaModelClient implements ReviewModel {
         }
         if (context < 4096 || context > 32768)
             throw new IllegalArgumentException("Context must be 4096..32768");
+        if (timeout.isNegative() || timeout.isZero()) throw new IllegalArgumentException("Timeout must be positive");
         if (outputTokens < 128 || outputTokens > 16384 || outputTokens > context - 1000)
             throw new IllegalArgumentException("Invalid output budget");
         if (!(thinking instanceof Boolean)
@@ -71,19 +75,20 @@ public final class OllamaModelClient implements ReviewModel {
         this.context = context;
         this.timeout = timeout;
         this.thinking = thinking;
+        this.requestedThinking = thinking;
         this.outputTokens = outputTokens;
     }
 
     public Map<String, Object> metadata() throws Exception {
         var version = request("api/version", null);
         var show = request("api/show", Map.of("model", model));
-        Object supportedThinking = show.getOrDefault("thinking", Map.of());
-        if (thinking instanceof String
-                && supportedThinking instanceof Map<?, ?> values
-                && values.get("values") instanceof List<?> levels
-                && !levels.contains(thinking))
-            throw new IllegalArgumentException(
-                    "The model does not support the selected reasoning level");
+        if (show.get("model_info") instanceof Map<?, ?> info
+                && info.get("general.architecture") instanceof String architecture
+                && info.get(architecture + ".context_length") instanceof Number nativeContext
+                && context > nativeContext.longValue())
+            throw new IllegalArgumentException("Requested context exceeds this model's advertised context limit");
+        Object supportedThinking = show.get("thinking") == null ? Map.of() : show.get("thinking");
+        thinking = resolveThinking(thinking, show);
         var tags = request("api/tags", null);
         String digest =
                 Json.list(tags.get("models")).stream()
@@ -92,7 +97,7 @@ public final class OllamaModelClient implements ReviewModel {
                         .map(entry -> String.valueOf(entry.get("digest")))
                         .findFirst()
                         .orElse("unknown");
-        return Map.of(
+        var metadata = new java.util.LinkedHashMap<String, Object>(Map.of(
                 "runtime",
                 version.get("version"),
                 "model",
@@ -112,7 +117,11 @@ public final class OllamaModelClient implements ReviewModel {
                 "supportedThinking",
                 supportedThinking,
                 "structuredOutput",
-                "canonical-json-schema");
+                "canonical-json-schema"));
+        metadata.put("thinkingRequested", requestedThinking);
+        metadata.put("schemaInPrompt", schemaInPrompt);
+        metadata.put("modelContextLimit", show.getOrDefault("model_info", Map.of()));
+        return metadata;
     }
 
     @Override
@@ -120,7 +129,7 @@ public final class OllamaModelClient implements ReviewModel {
             throws Exception {
         var payload = chatPayload(system, input, schema);
         if (!budget(payload).fits())
-            throw new IOException("Model request exceeds the conservative context budget; request not sent");
+            throw new ReviewModel.RequestTooLarge();
         var response = request("api/chat", payload);
         if (!Boolean.TRUE.equals(response.get("done"))
                 || "length".equals(response.get("done_reason"))) {
@@ -156,11 +165,18 @@ public final class OllamaModelClient implements ReviewModel {
                 "model", model, "stream", false, "think", thinking,
                 "messages", List.of(
                         Map.of("role", "system", "content",
-                                system + "\nRequired output JSON schema:\n" + Json.write(orderedSchema)),
+                                schemaInPrompt ? system + "\nRequired output JSON schema:\n" + Json.write(orderedSchema) : system),
                         Map.of("role", "user", "content", input)),
                 "format", orderedSchema,
                 "options", Map.of("temperature", 0, "num_ctx", context, "num_predict", outputTokens));
     }
+
+    public OllamaModelClient withOutputTokens(int tokens) {
+        return new OllamaModelClient(base, model, context, timeout, thinking, tokens).schemaInPrompt(schemaInPrompt).deadline(deadlineNanos);
+    }
+
+    public OllamaModelClient schemaInPrompt(boolean enabled) { schemaInPrompt = enabled; return this; }
+    public OllamaModelClient deadline(long nanos) { deadlineNanos = nanos; return this; }
 
     private static Long loadMillis(Map<String, Object> response) {
         Object value = response.get("load_duration");
@@ -243,8 +259,10 @@ public final class OllamaModelClient implements ReviewModel {
         else
             builder.header("Content-Type", "application/json")
                     .POST(HttpRequest.BodyPublishers.ofString(Json.write(payload)));
-        var response = http.send(builder.build(), HttpResponse.BodyHandlers.ofInputStream());
-        String body = Json.boundedBody(response.body(), 256_000);
+        long remaining = deadlineNanos == Long.MAX_VALUE ? timeout.toNanos() : Math.min(timeout.toNanos(), deadlineNanos - System.nanoTime());
+        if (remaining <= 0) throw new java.net.http.HttpTimeoutException("Review deadline exhausted before HTTP request");
+        var response = com.prreview.common.json.BoundedHttp.send(http, builder.build(), Duration.ofNanos(remaining), 256_000);
+        String body = new String(response.body(), java.nio.charset.StandardCharsets.UTF_8);
         if (response.statusCode() != 200)
             throw new IOException(
                     "Ollama HTTP " + response.statusCode() + "; check runtime/model availability");
@@ -269,5 +287,19 @@ public final class OllamaModelClient implements ReviewModel {
                     throw new IllegalArgumentException(
                             "Thinking must be true, false, low, medium, or high");
         };
+    }
+
+    /** Resolve a requested intent against captured runtime capabilities, never a model-name guess. */
+    public static Object resolveThinking(Object requested, Map<String, Object> show) {
+        if (show.get("thinking") instanceof Map<?, ?> metadata
+                && metadata.get("values") instanceof List<?> values && !values.isEmpty()) {
+            if (values.contains(requested)) return requested;
+            if (values.contains(false)) return values.contains(true) && !Boolean.FALSE.equals(requested);
+            if (values.contains("low") && Boolean.FALSE.equals(requested)) return "low";
+            if (Boolean.TRUE.equals(requested) && values.contains(metadata.get("default"))) return metadata.get("default");
+            throw new IllegalArgumentException("Unsupported thinking setting for advertised model capabilities");
+        }
+        // Legacy thinking runtimes have no values; preserve their explicit controls. No capability = no thinking.
+        return Json.list(show.getOrDefault("capabilities", List.of())).contains("thinking") ? requested : false;
     }
 }

@@ -23,7 +23,7 @@ public class ReviewServiceTest {
         server.createContext("/", exchange -> {
             Object response = switch (exchange.getRequestURI().getPath()) {
                 case "/api/version" -> Map.of("version", "synthetic");
-                case "/api/show" -> Map.of("details", Map.of());
+                case "/api/show" -> Map.of("details", Map.of(), "capabilities", List.of("thinking"));
                 case "/api/tags" -> Map.of("models", List.of());
                 case "/api/chat" -> {
                     int call = calls.incrementAndGet();
@@ -68,7 +68,7 @@ public class ReviewServiceTest {
             server.createContext("/", exchange -> {
                 Object response = switch (exchange.getRequestURI().getPath()) {
                     case "/api/version" -> Map.of("version", "synthetic");
-                    case "/api/show" -> Map.of("details", Map.of());
+                    case "/api/show" -> Map.of("details", Map.of(), "capabilities", List.of("thinking"));
                     case "/api/tags" -> Map.of("models", List.of());
                     case "/api/chat" -> {
                         var request = Json.object(new String(exchange.getRequestBody().readAllBytes(),

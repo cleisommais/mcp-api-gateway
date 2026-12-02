@@ -17,6 +17,52 @@ import java.util.Set;
 import java.util.concurrent.atomic.AtomicInteger;
 
 public class CandidateVerifierTest {
+    @Test void invalidRootAndDuplicateCandidatesStillHaveExplicitLifecycleOutcomes() throws Exception {
+        var duplicate=new CandidateVerifier(model(primary(List.of(finding,finding))),model(decision("supported")),3096);
+        var report=run(duplicate);
+        var lifecycle=Json.list(report.get("candidateLifecycle"));assertEquals(2,lifecycle.size());
+        assertEquals(1,lifecycle.stream().map(Json::map).filter(item->"duplicate".equals(item.get("status"))).count());
+        assertEquals(true,Json.map(report.get("candidateLifecycleSummary")).get("allAccountedFor"));
+        var bad=Json.object(primary(List.of(finding)));bad.put("summary","x".repeat(4001));
+        var invalid=run(new CandidateVerifier(model(Json.write(bad)),model(decision("supported")),3096));
+        assertEquals("partial",invalid.get("status"));
+        assertEquals("invalid-response",Json.map(Json.list(invalid.get("candidateLifecycle")).getFirst()).get("status"));
+    }
+    @Test void partialRepairOmissionPreservesEachIdentityAndRejectsUnknownRepairIds() throws Exception {
+        for (String gate : List.of("agreement", "recall")) {
+            for (boolean unknownId : List.of(false, true)) {
+                var first = new java.util.LinkedHashMap<>(finding);
+                first.put("evidence", "invalid-one"); first.put("claim", "First objective defect.");
+                var second = new java.util.LinkedHashMap<>(finding);
+                second.put("evidence", "invalid-two"); second.put("claim", "Second objective defect.");
+                var calls = new AtomicInteger();
+                ReviewModel proposing = new ReviewModel() {
+                    public String name() { return "partial-repair"; }
+                    public ModelGeneration generate(String system, String input, Map<String,Object> schema) throws Exception {
+                        if (calls.getAndIncrement() == 0) return new ModelGeneration(primary(List.of(first,second)),0,0,0);
+                        String prefix = "YOUR PREVIOUS RESPONSE FOR THIS SAME INPUT WAS REJECTED FOR THESE FINDINGS: ";
+                        String json = system.substring(system.indexOf(prefix) + prefix.length()).split("\\n")[0];
+                        var rejected = Json.<List<Map<String,Object>>>read(json, new io.modelcontextprotocol.json.TypeRef<>(){});
+                        var repaired = new java.util.LinkedHashMap<>(finding);
+                        repaired.put("claim", first.get("claim"));
+                        repaired.put("candidateId", unknownId ? "unknown" : rejected.getFirst().get("candidateId"));
+                        return new ModelGeneration(primary(List.of(repaired)),0,0,0);
+                    }
+                };
+                var verifier = new CandidateVerifier(proposing,model(decision("supported")),3096);
+                verifier.setPublicationGate(gate);
+                var report = run(verifier);
+                var lifecycle = Json.list(report.get("candidateLifecycle"));
+                assertEquals(2,lifecycle.size());
+                assertNotEquals(Json.map(lifecycle.get(0)).get("candidateId"),Json.map(lifecycle.get(1)).get("candidateId"));
+                assertTrue(lifecycle.stream().map(Json::map).noneMatch(item -> "unresolved".equals(item.get("status"))));
+                int lost = unknownId ? 2 : 1;
+                assertEquals(lost,Json.list(report.get(gate.equals("recall") ? "unanchoredCandidates" : "withheldCandidates")).size()
+                        + (gate.equals("recall") ? 0 : Json.list(Json.map(Json.list(Json.map(report.get("verification")).get("batches")).getFirst()).getOrDefault("unrecoveredCandidates",List.of())).size()));
+                if (gate.equals("agreement")) assertEquals("partial",report.get("status"));
+            }
+        }
+    }
     private static final String PATCH = "@@ -1 +1 @@\n-old();\n+broken();";
     private final Map<String, Object> finding =
             Map.of(
@@ -636,7 +682,9 @@ public class CandidateVerifierTest {
         var report = run(new CandidateVerifier(recovering, model(decision("supported")), 3096));
         assertEquals(2, calls.get());
         assertTrue(systems.get(1).contains("YOUR PREVIOUS RESPONSE FOR THIS SAME INPUT WAS REJECTED"));
-        assertEquals("complete", report.get("status"));
+        assertEquals("partial", report.get("status"));
+        assertEquals(1, Json.list(report.get("candidateLifecycle")).size());
+        assertEquals("unresolved-repair", Json.map(Json.list(report.get("candidateLifecycle")).getFirst()).get("status"));
         var batches = Json.list(Json.map(report.get("verification")).get("batches"));
         assertEquals(1, batches.size());
         assertEquals("invalid-primary-evidence",

@@ -14,9 +14,40 @@ import java.net.URI;
 import java.nio.charset.StandardCharsets;
 import java.time.Duration;
 import java.util.Map;
+import java.util.List;
 import java.util.concurrent.atomic.AtomicReference;
 
 public class OllamaModelClientTest {
+    @Test void resolvesOnlyAdvertisedThinkingControlsAndValidatesTheNativeContext() throws Exception {
+        var named=Map.<String,Object>of("thinking",Map.of("values",List.of("low","medium","high"),"default","medium"));
+        assertEquals("low",OllamaModelClient.resolveThinking(false,named));
+        assertEquals("medium",OllamaModelClient.resolveThinking(true,named));
+        var bool=Map.<String,Object>of("thinking",Map.of("values",List.of(false,true)));
+        assertEquals(true,OllamaModelClient.resolveThinking("low",bool));
+        assertEquals(false,OllamaModelClient.resolveThinking(false,bool));
+        assertEquals(false,OllamaModelClient.resolveThinking("high",Map.of("thinking",Map.of("values",List.of(false)))));
+        assertEquals(false,OllamaModelClient.resolveThinking("medium",Map.of("capabilities",List.of("completion"))));
+        assertThrows(IllegalArgumentException.class,()->OllamaModelClient.resolveThinking("high",Map.of("thinking",Map.of("values",List.of("minimal")))));
+        server=HttpServer.create(new InetSocketAddress("127.0.0.1",0),0);
+        server.createContext("/",e->{
+            Object value=e.getRequestURI().getPath().equals("/api/show")
+                    ?Map.of("model_info",Map.of("general.architecture","fixture","fixture.context_length",4096))
+                    :Map.of("version","fixture");
+            var bytes=Json.write(value).getBytes();e.sendResponseHeaders(200,bytes.length);e.getResponseBody().write(bytes);e.close();
+        });server.start();
+        var tooLarge=new OllamaModelClient(URI.create("http://127.0.0.1:"+server.getAddress().getPort()+"/"),"fixture",8192,Duration.ofSeconds(2));
+        assertThrows(IllegalArgumentException.class,tooLarge::metadata);
+    }
+
+    @Test void schemaCopyCanBeDisabledWithoutChangingTheNativeFormatOrBudgetAccounting() throws Exception {
+        var captured=new AtomicReference<Map<String,Object>>();
+        var model=start(captured,200,"stop").schemaInPrompt(false);
+        var budget=model.inputBudget("policy","data",ReviewEngine.SCHEMA);
+        model.generate("policy","data",ReviewEngine.SCHEMA);
+        assertEquals("policy",Json.map(Json.list(captured.get().get("messages")).getFirst()).get("content"));
+        assertEquals(ReviewEngine.SCHEMA,captured.get().get("format"));
+        assertEquals(Json.write(captured.get()).getBytes(StandardCharsets.UTF_8).length,budget.requestBytes());
+    }
     private HttpServer server;
 
     @AfterEach

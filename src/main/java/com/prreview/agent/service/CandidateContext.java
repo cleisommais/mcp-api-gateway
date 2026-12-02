@@ -692,6 +692,8 @@ final class CandidateContext {
                     entry.put("search", literal);
                     entry.put("filesSearched", found.filesSearched());
                     entry.put("indexComplete", found.complete());
+                    entry.put("repositoryComplete", found.complete());
+                    entry.put("searchScope", found.scope());
                     entry.put("truncated", found.truncated());
                     var results = new ArrayList<Object>();
                     for (var snippet : found.snippets()) {

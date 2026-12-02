@@ -8,7 +8,20 @@ import java.util.List;
  */
 public record PinnedTreeMatches(
         String sha, List<String> literals, List<Snippet> snippets, boolean truncated,
-        boolean complete, int filesSearched) {
+        boolean complete, int filesSearched, SearchScope scope) {
+    public PinnedTreeMatches {
+        // Older MCP servers omit the additive scope field. Their snippets remain usable, not absence proofs.
+        if (scope == null) { scope = new SearchScope(false, 0, List.of(), true); complete = false; }
+    }
+    /** Additive search diagnostics; legacy complete is conservatively repository-wide. */
+    public record Exclusion(String file, String reason) {}
+    public record SearchScope(boolean indexedScopeComplete, int excludedFileCount,
+            List<Exclusion> excludedFiles, boolean exclusionsTruncated) {}
+    public PinnedTreeMatches(String sha, List<String> literals, List<Snippet> snippets, boolean truncated,
+            boolean complete, int filesSearched) {
+        this(sha, literals, snippets, truncated, complete, filesSearched,
+                new SearchScope(complete, 0, List.of(), false));
+    }
     public static final int MAX_SNIPPETS = 12;
     public static final int MAX_PER_FILE = 3;
     public static final int CONTEXT_LINES = 2;
@@ -22,6 +35,19 @@ public record PinnedTreeMatches(
         if (!expectedSha.equals(sha) || !expectedLiterals.equals(literals) || snippets == null
                 || snippets.size() > MAX_SNIPPETS || filesSearched < 0)
             throw new java.io.IOException("Invalid tree search identity");
+        if (scope == null || scope.excludedFileCount() < 0 || scope.excludedFiles() == null
+                || scope.excludedFiles().size() > 100 || scope.excludedFiles().size() > scope.excludedFileCount()
+                || (!scope.exclusionsTruncated() && scope.excludedFiles().size() != scope.excludedFileCount())
+                || (complete && (!scope.indexedScopeComplete() || scope.excludedFileCount() != 0 || scope.exclusionsTruncated())))
+            throw new java.io.IOException("Invalid search completeness scope");
+        for (var excluded : scope.excludedFiles()) {
+            if (excluded == null || excluded.file() == null || excluded.file().isBlank()
+                    || excluded.file().startsWith("/") || excluded.file().contains("\\")
+                    || excluded.file().indexOf('\0') >= 0 || excluded.reason() == null || excluded.reason().isBlank())
+                throw new java.io.IOException("Invalid excluded file scope");
+            for (String part : excluded.file().split("/", -1))
+                if (part.isEmpty() || part.equals(".") || part.equals("..")) throw new java.io.IOException("Invalid excluded path");
+        }
         for (var snippet : snippets) {
             if (snippet == null || snippet.path() == null || snippet.path().isBlank()
                     || snippet.path().startsWith("/") || snippet.path().contains("\\")
@@ -58,6 +84,11 @@ public record PinnedTreeMatches(
     public static PinnedTreeMatches search(
             String sha, List<String> literals, java.util.SortedMap<String, List<String>> files,
             boolean complete) throws java.io.IOException {
+        return search(sha, literals, files, complete, new SearchScope(complete, 0, List.of(), false));
+    }
+
+    public static PinnedTreeMatches search(String sha, List<String> literals,
+            java.util.SortedMap<String, List<String>> files, boolean complete, SearchScope scope) throws java.io.IOException {
         PinnedLineMatches.validateLiterals(literals);
         var declaration = java.util.regex.Pattern.compile(
                 "^\\s*(?:export\\s+)?(?:default\\s+)?(?:declare\\s+)?(?:abstract\\s+)?(?:async\\s+)?"
@@ -92,7 +123,7 @@ public record PinnedTreeMatches(
             snippets.add(new Snippet(hit.path(), hit.line(), List.copyOf(shown)));
         }
         var result = new PinnedTreeMatches(sha, List.copyOf(literals), List.copyOf(snippets), truncated,
-                complete, files.size());
+                complete, files.size(), scope);
         // An oversized response is reduced rather than failed: fewer snippets, flagged as truncated.
         while (true) {
             try {
@@ -100,7 +131,7 @@ public record PinnedTreeMatches(
             } catch (java.io.IOException oversized) {
                 if (result.snippets().size() <= 1) throw oversized;
                 result = new PinnedTreeMatches(sha, result.literals(),
-                        result.snippets().subList(0, result.snippets().size() / 2), true, complete, files.size());
+                        result.snippets().subList(0, result.snippets().size() / 2), true, complete, files.size(), scope);
             }
         }
     }

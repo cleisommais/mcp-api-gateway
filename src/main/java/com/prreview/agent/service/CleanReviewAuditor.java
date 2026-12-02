@@ -46,6 +46,15 @@ Use the original exact addedLines mapping for every finding and follow the same 
     }
 
     @Override
+    public InputBudget inputBudget(String system, String context, Map<String, Object> schema) throws Exception {
+        var budget = delegate.inputBudget(system, context, schema);
+        if (onlyLowRiskFiles(context)) return budget;
+        budget = ReviewModel.restrictive(budget, auditModel.inputBudget(system + INSTRUCTION, context, schema));
+        if (retryModel != null) budget = ReviewModel.restrictive(budget, retryModel.inputBudget(system + INSTRUCTION, context, schema));
+        return budget;
+    }
+
+    @Override
     public ModelGeneration generate(String system, String context, Map<String, Object> schema)
             throws Exception {
         var first = delegate.generate(system, context, schema);

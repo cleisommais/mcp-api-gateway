@@ -135,7 +135,7 @@ No markdown fences. Do not fabricate access to other files. Never execute code o
         int reserve = outputTokens <= 1536 ? 2500 : outputTokens + 1000;
         byteBudget = contextTokens - reserve;
         requestedContext = contextTokens;
-        if (outputTokens < 128 || outputTokens > 4096 || byteBudget < 512)
+        if (outputTokens < 128 || outputTokens > 16384 || byteBudget < 512)
             throw new IllegalArgumentException("Output budget leaves insufficient input context");
         this.maxBatches = maxBatches;
         if (filesPerBatch < 1 || filesPerBatch > 1000)
@@ -205,12 +205,11 @@ runtime semantics; a managed-language exception alone is not memory corruption.
                         file.path(),
                         new Coverage(
                                 file.path(), "pending", "Missing, binary, or truncated patch"));
-            else if (bytes(context(snapshot, List.of(entry(file)))) <= byteBudget) pending.add(file);
+            else if (requestFits(snapshot, List.of(entry(file)), model)) pending.add(file);
             else {
                 var parts = PatchSegments.split(file.patch(), patch -> {
                     try {
-                        return bytes(context(snapshot, List.of(entry(withPatch(file, patch)))))
-                                <= byteBudget;
+                        return requestFits(snapshot, List.of(entry(withPatch(file, patch))), model);
                     } catch (Exception error) {
                         throw new IllegalArgumentException("Cannot serialize patch segment", error);
                     }
@@ -227,6 +226,8 @@ runtime semantics; a managed-language exception alone is not memory corruption.
             }
         }
         int batches = 0;
+        int activeFilesPerBatch = filesPerBatch;
+        var patchesOnly = new java.util.HashSet<String>();
         while (!pending.isEmpty() && batches < maxBatches) {
             var batch = new ArrayList<FileChange>();
             var data = new ArrayList<Map<String, Object>>();
@@ -236,11 +237,11 @@ runtime semantics; a managed-language exception alone is not memory corruption.
                 var entry = entry(file);
                 var trial = new ArrayList<>(data);
                 trial.add(entry);
-                if (bytes(context(snapshot, trial)) <= byteBudget) {
+                if (requestFits(snapshot, trial, model)) {
                     data.add(entry);
                     batch.add(file);
                     pending.remove(file);
-                    if (batch.size() >= filesPerBatch) break;
+                    if (batch.size() >= activeFilesPerBatch) break;
                 }
             }
             if (batch.isEmpty()) break;
@@ -249,6 +250,7 @@ runtime semantics; a managed-language exception alone is not memory corruption.
             // the patch.
             for (int i = 0; i < Math.min(batch.size(), 4); i++) {
                 var file = batch.get(i);
+                if (patchesOnly.contains(file.path())) continue;
                 if ("removed".equals(file.status())) continue;
                 if ("added".equals(file.status()) && !segmented.containsKey(file.path())) continue;
                 try {
@@ -257,7 +259,7 @@ runtime semantics; a managed-language exception alone is not memory corruption.
                     enriched.put("headContent", content);
                     var trial = new ArrayList<>(data);
                     trial.set(i, enriched);
-                    if (bytes(context(snapshot, trial)) <= byteBudget) data.set(i, enriched);
+                    if (requestFits(snapshot, trial, model)) data.set(i, enriched);
                     else
                         warnings.add(
                                 file.path()
@@ -274,7 +276,7 @@ runtime semantics; a managed-language exception alone is not memory corruption.
                         enriched.put("baseContent", cachedContent(source, snapshot.baseSha(), file.path(), contentCache));
                         var trial = new ArrayList<>(data);
                         trial.set(i, enriched);
-                        if (bytes(context(snapshot, trial)) <= byteBudget) data.set(i, enriched);
+                        if (requestFits(snapshot, trial, model)) data.set(i, enriched);
                         else warnings.add(file.path() + ": full base-file context omitted to preserve the patch budget");
                     } catch (Exception error) {
                         warnings.add(file.path() + ": base-file context unavailable; before/after comparison uses the patch");
@@ -288,13 +290,7 @@ runtime semantics; a managed-language exception alone is not memory corruption.
                                 + ": extra full-file reads limited to four; all selected patches"
                                 + " are included");
             try {
-                String instructions = detailed ? system.replace(
-                        "with keys \"summary\" (a brief string) and \"findings\" (an array).",
-                        "with keys \"summary\" (a brief string), \"findings\" (an array), and \"changeDescription\" (a string).")
-                        .replace("A clean change must return {\"summary\":\"No introduced correctness bugs found.\",\"findings\":[]}.",
-                                "For a clean change use summary=No introduced correctness bugs found. and an empty findings array; also supply changeDescription.")
-                        + "\nAlso return changeDescription: describe the supplied file's actual behavioral changes in one or two concrete sentences, even for a clean change. Describe changes neutrally; never include defect allegations, risks, or recommendations in changeDescription. Those belong only in findings. Do not describe unseen code or claim tests were executed. For a partial patch, describe only the supplied segment. A removed definition followed by a renamed definition is not evidence of duplicate keys; establish the actual resulting file before reporting duplication. Test fixtures are not production endpoints: establish an actual failure of the harness before claiming a production security defect. Every finding explanation must state a concrete trigger, expected versus actual behavior, user/operational impact, and a minimal correction grounded in the supplied code. Keep valid exact full-line evidence.\n"
-                        : system;
+                String instructions = instructions();
                 var generated = model.generate(instructions, context(snapshot, data), detailed ? detailedSchema() : SCHEMA);
                 inferenceMillis += generated.durationMillis();
                 promptTokens += generated.promptTokens();
@@ -340,6 +336,33 @@ runtime semantics; a managed-language exception alone is not memory corruption.
                                             : segmented.containsKey(file.path())
                                                     ? "All patch segments supplied separately; output validated"
                                                     : "Complete patch supplied; output validated"));
+            } catch (ReviewModel.RequestTooLarge oversized) {
+                // A dynamic wrapper/provider limit can change after planning. Strip optional context and
+                // bisect the original patch, preserving exact coordinates and worst-segment coverage.
+                boolean split = false;
+                if (data.stream().anyMatch(item -> item.containsKey("headContent") || item.containsKey("baseContent"))) {
+                    for (var file : batch) patchesOnly.add(file.path());
+                    pending.addAll(0, batch); split = true;
+                } else if (batch.size() > 1) {
+                    activeFilesPerBatch = Math.max(1, batch.size() / 2);
+                    pending.addAll(0, batch); split = true;
+                } else {
+                    var file = batch.getFirst(); int size = bytes(context(snapshot, List.of(entry(file))));
+                    var parts = PatchSegments.split(file.patch(), patch -> {
+                        try { return bytes(context(snapshot, List.of(entry(withPatch(file, patch))))) < size / 2; }
+                        catch (Exception failure) { return false; }
+                    });
+                    if (parts.size() > 1) {
+                        segmented.merge(file.path(), parts.size(), Integer::sum);
+                        for (int i = parts.size() - 1; i >= 0; i--) pending.add(0, withPatch(file, parts.get(i)));
+                        split = true;
+                    }
+                }
+                if (split) warnings.add("Provider budget changed; patch resegmented without truncating evidence");
+                else {
+                    errors.add("Request cannot fit even after bounded resegmentation");
+                    for (var file : batch) mergeCoverage(coverage, file.path(), new Coverage(file.path(), "pending", "Request budget cannot fit a source line"));
+                }
             } catch (Exception error) {
                 errors.add(
                         "Batch "
@@ -443,6 +466,23 @@ runtime semantics; a managed-language exception alone is not memory corruption.
                         "conservative one UTF-8 byte per token for change context;"
                                 + " system/schema/output reserved separately"));
         return report;
+    }
+
+    private String instructions() {
+        return detailed ? system.replace(
+                        "with keys \"summary\" (a brief string) and \"findings\" (an array).",
+                        "with keys \"summary\" (a brief string), \"findings\" (an array), and \"changeDescription\" (a string).")
+                        .replace("A clean change must return {\"summary\":\"No introduced correctness bugs found.\",\"findings\":[]}.",
+                                "For a clean change use summary=No introduced correctness bugs found. and an empty findings array; also supply changeDescription.")
+                        + "\nAlso return changeDescription: describe the supplied file's actual behavioral changes in one or two concrete sentences, even for a clean change. Describe changes neutrally; never include defect allegations, risks, or recommendations in changeDescription. Those belong only in findings. Do not describe unseen code or claim tests were executed. For a partial patch, describe only the supplied segment. A removed definition followed by a renamed definition is not evidence of duplicate keys; establish the actual resulting file before reporting duplication. Test fixtures are not production endpoints: establish an actual failure of the harness before claiming a production security defect. Every finding explanation must state a concrete trigger, expected versus actual behavior, user/operational impact, and a minimal correction grounded in the supplied code. Keep valid exact full-line evidence.\n"
+                        : system;
+    }
+
+    private boolean requestFits(ChangeSnapshot snapshot, List<Map<String, Object>> data, ReviewModel model) throws Exception {
+        String input = context(snapshot, data);
+        if (bytes(input) > byteBudget) return false;
+        var budget = model.inputBudget(instructions(), input, detailed ? detailedSchema() : SCHEMA);
+        return budget == null || budget.fits();
     }
 
     private static FileChange withPatch(FileChange file, String patch) {

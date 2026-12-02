@@ -20,6 +20,31 @@ import java.util.Map;
 import java.util.concurrent.atomic.AtomicInteger;
 
 public class OpenAiModelClientTest {
+    @Test void deadlineCoversBodyAndCancellationDoesNotPreventTheNextRequest() throws Exception {
+        var count = new AtomicInteger();
+        var executor = java.util.concurrent.Executors.newCachedThreadPool();
+        var server = HttpServer.create(new InetSocketAddress("127.0.0.1",0),0);
+        server.setExecutor(executor);
+        server.createContext("/responses", exchange -> {
+            var bytes = Json.write(response("completed","output_text")).getBytes(java.nio.charset.StandardCharsets.UTF_8);
+            exchange.sendResponseHeaders(200,bytes.length); exchange.getResponseBody().flush();
+            try {
+                if (count.getAndIncrement()==0) Thread.sleep(1200);
+                exchange.getResponseBody().write(bytes);
+            } catch (InterruptedException interrupted) { Thread.currentThread().interrupt(); }
+            finally { exchange.close(); }
+        }); server.start();
+        try {
+            var client=new OpenAiModelClient(URI.create("http://127.0.0.1:"+server.getAddress().getPort()+"/"),
+                    "gpt-6-luna","synthetic-key","low",4096,Duration.ofMillis(400),budget(),
+                    new BigDecimal("0.10"),new BigDecimal("0.50"));
+            long started=System.nanoTime();
+            assertThrows(java.net.http.HttpTimeoutException.class,()->client.generate("policy","data",Map.of()));
+            assertTrue((System.nanoTime()-started)/1_000_000<1000);
+            assertEquals("{}",client.generate("policy","data",Map.of()).content());
+            assertEquals(2,Json.list(Json.object(Files.readString(directory.resolve("budget.json"))).get("attempts")).size());
+        } finally { server.stop(0); executor.shutdownNow(); }
+    }
     @TempDir Path directory;
 
     private CampaignBudget budget() {
