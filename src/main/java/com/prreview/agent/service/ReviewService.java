@@ -140,7 +140,8 @@ public final class ReviewService implements AutoCloseable {
                         Duration.ofSeconds(integer("REVIEW_TIMEOUT_SECONDS", 180, 1, 600)),
                         OllamaModelClient.parseThinking(value("INVESTIGATOR_THINK", "false")), integer("INVESTIGATOR_OUTPUT_TOKENS", 768, 128,
                                 integer("OLLAMA_MAX_OUTPUT_TOKENS", 16384, 128, 16384)));
-                planner.deadline(deadline).schemaInPrompt(booleanValue("OLLAMA_SCHEMA_IN_PROMPT", false));
+                planner.deadline(deadline).schemaInPrompt(booleanValue("OLLAMA_SCHEMA_IN_PROMPT", false))
+                        .bytesPerToken(integer("REVIEW_INPUT_BYTES_PER_TOKEN", 1, 1, 3));
                 providers.add(Map.of("role", "investigator", "provider", "ollama", "metadata", planner.metadata()));
                 investigator = new JsonRetryModel(limited(planner, "investigator", "ollama"), "investigator", jsonRetries);
             }
@@ -213,7 +214,8 @@ public final class ReviewService implements AutoCloseable {
                                                     : audit ? "CLEAN_AUDIT_THINK" : "OLLAMA_THINK",
                                             verifier ? "false" : "medium")),
                             roleOutput);
-            local.schemaInPrompt(booleanValue("OLLAMA_SCHEMA_IN_PROMPT", false)).deadline(deadline);
+            local.schemaInPrompt(booleanValue("OLLAMA_SCHEMA_IN_PROMPT", false)).deadline(deadline)
+                    .bytesPerToken(integer("REVIEW_INPUT_BYTES_PER_TOKEN", 1, 1, 3));
             providers.add(Map.of("role", role, "provider", provider, "metadata", local.metadata()));
             delegate = local;
         } else {
@@ -249,7 +251,8 @@ public final class ReviewService implements AutoCloseable {
                     URI.create(value("OLLAMA_BASE_URL", "http://localhost:11435/")),
                     value("VERIFIER_MODEL", "qwen3:14b"), runtimeContext(), Duration.ofSeconds(seconds),
                     OllamaModelClient.parseThinking("false"), Math.max(roleOutput, integer("RECOVERY_OUTPUT_TOKENS", Math.min(maxOutput, roleOutput * 2), 128, maxOutput)));
-            plain.schemaInPrompt(booleanValue("OLLAMA_SCHEMA_IN_PROMPT", false)).deadline(deadline);
+            plain.schemaInPrompt(booleanValue("OLLAMA_SCHEMA_IN_PROMPT", false)).deadline(deadline)
+                    .bytesPerToken(integer("REVIEW_INPUT_BYTES_PER_TOKEN", 1, 1, 3));
             providers.add(Map.of("role", "verifier-no-think-retry", "provider", provider, "metadata", plain.metadata()));
             var reasoning = new JsonRetryModel(bounded, role, jsonRetries);
             var fallback = new JsonRetryModel(limited(plain, "verifier-no-think-retry", provider),
@@ -444,6 +447,7 @@ public final class ReviewService implements AutoCloseable {
                                 output,
                                 integer("REVIEW_FILES_PER_BATCH", 1, 1, 1000),
                                 overviewModel != null)
+                        .inputBytesPerToken(integer("REVIEW_INPUT_BYTES_PER_TOKEN", 1, 1, 3))
                         .review(source, snapshot, model, verified != null && executionMode.equals("phase-separated"));
         if (verified != null) verified.annotate(report);
         cleanAuditor.annotate(report);

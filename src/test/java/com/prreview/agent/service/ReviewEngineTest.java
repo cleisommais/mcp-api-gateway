@@ -94,6 +94,24 @@ public class ReviewEngineTest {
     }
 
     @Test
+    void acceptsLineNumberLabelledEvidenceOnlyWhenItNamesTheCitedLine() {
+        var added = Map.of("Example.java", ReviewEngine.addedLines(PATCH));
+        var finding =
+                ReviewEngine.validateFinding(candidate("Example.java", 1, "1: broken();"), added);
+        assertEquals("broken();", finding.evidence());
+        assertEquals(
+                "broken();",
+                ReviewEngine.validateFinding(
+                                candidate("Example.java", 1, "Line 1: broken();"), added)
+                        .evidence());
+        assertThrows(
+                IllegalArgumentException.class,
+                () ->
+                        ReviewEngine.validateFinding(
+                                candidate("Example.java", 1, "7: broken();"), added));
+    }
+
+    @Test
     void handlesMultipleHunksAndRemovedLines() {
         var lines =
                 ReviewEngine.addedLines(
@@ -258,6 +276,27 @@ public class ReviewEngineTest {
         assertTrue(reasons.contains("truncated"));
         assertTrue(reasons.contains("exceeds"));
         assertTrue(reasons.contains("batch limit"));
+    }
+
+    @Test
+    void calibratedBytesPerTokenLetsRelatedFilesShareOneRequest() throws Exception {
+        String patch = "@@ -0,0 +1 @@\n+" + "a".repeat(1500);
+        var files = List.of(file("One.java", patch, true), file("Two.java", patch, true));
+        var legacyCalls = new java.util.concurrent.atomic.AtomicInteger();
+        new ReviewEngine(8192, 4, "original", 1536, 4)
+                .review(new FakeSource(files, true), model((s, c) -> {
+                    legacyCalls.incrementAndGet();
+                    return "{\"summary\":\"OK\",\"findings\":[]}";
+                }));
+        var calibratedCalls = new java.util.concurrent.atomic.AtomicInteger();
+        new ReviewEngine(8192, 4, "original", 1536, 4).inputBytesPerToken(2)
+                .review(new FakeSource(files, true), model((s, c) -> {
+                    calibratedCalls.incrementAndGet();
+                    return "{\"summary\":\"OK\",\"findings\":[]}";
+                }));
+        assertEquals(2, legacyCalls.get());
+        assertEquals(1, calibratedCalls.get());
+        assertThrows(IllegalArgumentException.class, () -> new ReviewEngine(8192, 4).inputBytesPerToken(4));
     }
 
     @Test

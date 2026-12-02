@@ -42,7 +42,9 @@ public final class ReviewReplay {
         if ("true".equals(env.get("EXTERNAL_INFERENCE_ENABLED")))
             throw new SecurityException("Replay is restricted to local inference");
         // A frozen report replays recorded primary proposals so later stages are compared on identical candidates.
-        var frozen = env.get("REPLAY_FROZEN_REPORT") == null ? null
+        var frozen = env.get("REPLAY_FROZEN_FINDINGS") != null
+                ? frozenFindings(java.util.Arrays.stream(env.get("REPLAY_FROZEN_FINDINGS").split(",")).map(Path::of).toList())
+                : env.get("REPLAY_FROZEN_REPORT") == null ? null
                 : frozenPrimary(Path.of(env.get("REPLAY_FROZEN_REPORT")));
         var service = new ReviewService(env, "github", snapshot.repository(), frozen,
                 new ConcurrencyGate(1, 8, Duration.ofMinutes(30)));
@@ -114,6 +116,70 @@ public final class ReviewReplay {
                     output = Json.write(Map.of("summary", "Recorded primary proposal",
                             "findings", queue == null || queue.isEmpty() ? List.of() : queue.poll()));
                     assigned.put(input, output);
+                }
+                return new com.prreview.domain.model.ModelGeneration(output, 0, 0, 0);
+            }
+        };
+    }
+
+    /**
+     * Replays recorded proposals (accepted and structurally rejected) from single-mode reports into whichever
+     * semantic batch carries the cited changed line, so verifier comparisons share identical candidates without
+     * forcing one file per batch. Proposals citing a line absent from every supplied patch are not replayed.
+     */
+    static com.prreview.domain.port.ReviewModel frozenFindings(List<Path> reportFiles) throws IOException {
+        var proposals = new ArrayList<Map<String, Object>>();
+        var seen = new java.util.HashSet<String>();
+        var models = new ArrayList<String>();
+        for (Path file : reportFiles) {
+            var report = Json.object(Files.readString(file));
+            models.add(String.valueOf(report.get("model")));
+            var all = new ArrayList<Object>(Json.list(report.getOrDefault("findings", List.of())));
+            for (Object rejected : Json.list(report.getOrDefault("rejectedFindings", List.of())))
+                all.add(Json.map(rejected).get("candidate"));
+            for (Object value : all) {
+                if (!(value instanceof Map<?, ?>)) continue;
+                var source = Json.map(value);
+                var proposal = new LinkedHashMap<String, Object>();
+                for (String key : List.of("file", "line", "severity", "claim", "explanation", "evidence", "evidenceSide"))
+                    if (source.get(key) != null) proposal.put(key, source.get(key));
+                proposal.putIfAbsent("evidenceSide", "head");
+                if (seen.add(proposal.get("file") + "|" + proposal.get("line") + "|" + proposal.get("explanation")))
+                    proposals.add(proposal);
+            }
+        }
+        var assigned = new java.util.HashSet<Integer>();
+        var outputs = new java.util.HashMap<String, String>();
+        String name = "frozen-findings:" + String.join("+", models);
+        return new com.prreview.domain.port.ReviewModel() {
+            @Override
+            public String name() {
+                return name;
+            }
+
+            @Override
+            public com.prreview.domain.model.ModelGeneration generate(
+                    String system, String input, Map<String, Object> schema) throws Exception {
+                String output = outputs.get(input);
+                if (output == null) {
+                    var selected = new ArrayList<Object>();
+                    for (Object value : Json.list(Json.object(input).get("files"))) {
+                        var entry = Json.map(value);
+                        String path = Json.text(entry, "path");
+                        var added = Json.map(entry.getOrDefault("addedLines", Map.of()));
+                        var removed = Json.map(entry.getOrDefault("removedLines", Map.of()));
+                        for (int index = 0; index < proposals.size(); index++) {
+                            var proposal = proposals.get(index);
+                            var lines = "base".equals(proposal.get("evidenceSide")) ? removed : added;
+                            if (!assigned.contains(index) && path.equals(proposal.get("file"))
+                                    && lines.containsKey(String.valueOf(proposal.get("line")))) {
+                                assigned.add(index);
+                                selected.add(proposal);
+                            }
+                        }
+                    }
+                    output = Json.write(Map.of("summary", "Recorded primary proposals", "findings", selected));
+                    outputs.put(input, output);
                 }
                 return new com.prreview.domain.model.ModelGeneration(output, 0, 0, 0);
             }

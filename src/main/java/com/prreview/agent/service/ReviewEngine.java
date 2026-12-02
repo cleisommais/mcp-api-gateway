@@ -104,7 +104,9 @@ No markdown fences. Do not fabricate access to other files. Never execute code o
                                                             Map.of("type", "string", "enum", List.of("head", "base")))))));
     private static final Pattern HUNK =
             Pattern.compile("^@@ -(\\d+)(?:,(\\d+))? \\+(\\d+)(?:,(\\d+))? @@.*");
-    private final int byteBudget;
+    private int byteBudget;
+    private int byteBudgetReserve;
+    private int bytesPerToken = 1;
     private final int requestedContext;
     private final int maxBatches;
     private final int filesPerBatch;
@@ -124,6 +126,13 @@ No markdown fences. Do not fabricate access to other files. Never execute code o
         this(contextTokens, maxBatches, profile, outputTokens, 1000);
     }
 
+    public ReviewEngine inputBytesPerToken(int bytes) {
+        if (bytes < 1 || bytes > 3) throw new IllegalArgumentException("Bytes per token must be between 1 and 3");
+        byteBudget = (requestedContext - (byteBudgetReserve)) * bytes;
+        bytesPerToken = bytes;
+        return this;
+    }
+
     public ReviewEngine(int contextTokens, int maxBatches, String profile, int outputTokens, int filesPerBatch) {
         this(contextTokens, maxBatches, profile, outputTokens, filesPerBatch, false);
     }
@@ -134,6 +143,7 @@ No markdown fences. Do not fabricate access to other files. Never execute code o
         // One UTF-8 byte per token is deliberately conservative for English source and Java code.
         int reserve = outputTokens <= 1536 ? 2500 : outputTokens + 1000;
         byteBudget = contextTokens - reserve;
+        byteBudgetReserve = reserve;
         requestedContext = contextTokens;
         if (outputTokens < 128 || outputTokens > 16384 || byteBudget < 512)
             throw new IllegalArgumentException("Output budget leaves insufficient input context");
@@ -788,9 +798,10 @@ runtime semantics; a managed-language exception alone is not memory corruption.
             throw new IllegalArgumentException("Pinned base SHA is unavailable");
         String actual = (side.equals("base") ? removed : selected).getOrDefault(path, Map.of()).get(line);
         String evidence = Json.text(value, "evidence");
-        if (actual == null || actual.isBlank() || !actual.strip().equals(evidence.strip()))
+        if (actual == null || actual.isBlank() || !evidenceMatches(actual, evidence, line))
             throw new IllegalArgumentException(
                     "File/side-specific line/evidence does not match the pinned patch");
+        evidence = actual;
         String severity = Json.text(value, "severity");
         String explanation = Json.text(value, "explanation");
         if (value.containsKey("claim")) {
@@ -805,6 +816,20 @@ runtime semantics; a managed-language exception alone is not memory corruption.
             throw new IllegalArgumentException("Invalid severity or explanation");
         return new Finding(path, line, severity, explanation, evidence, side,
                 side.equals("base") ? expectedBaseSha : null);
+    }
+
+    private static final Pattern LINE_PREFIX = Pattern.compile("^\\s*(?:Line\\s+)?(\\d+)\\s*:\\s?(.*)$");
+
+    /** Exact match, or a quotation whose line-number labels point at the cited pinned line. */
+    static boolean evidenceMatches(String actual, String evidence, int line) {
+        if (actual.strip().equals(evidence.strip())) return true;
+        for (String text : evidence.split("\n")) {
+            var matcher = LINE_PREFIX.matcher(text);
+            if (matcher.matches() && Integer.parseInt(matcher.group(1)) == line
+                    && matcher.group(2).strip().equals(actual.strip()))
+                return true;
+        }
+        return false;
     }
 
     static Map<Integer, String> addedLines(String patch) {

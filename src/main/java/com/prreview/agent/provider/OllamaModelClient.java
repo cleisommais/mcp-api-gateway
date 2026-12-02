@@ -38,6 +38,7 @@ public final class OllamaModelClient implements ReviewModel {
     private final Object requestedThinking;
     private final int outputTokens;
     private boolean schemaInPrompt = true;
+    private int bytesPerToken = 1;
     private long deadlineNanos = Long.MAX_VALUE;
 
     public OllamaModelClient(URI base, String model, int context, Duration timeout) {
@@ -154,8 +155,8 @@ public final class OllamaModelClient implements ReviewModel {
     }
 
     private InputBudget budget(Map<String, Object> payload) throws Exception {
-        return new InputBudget(context, outputTokens, 1024,
-                Json.write(payload).getBytes(java.nio.charset.StandardCharsets.UTF_8).length);
+        long bytes = Json.write(payload).getBytes(java.nio.charset.StandardCharsets.UTF_8).length;
+        return new InputBudget(context, outputTokens, 1024, (bytes + bytesPerToken - 1) / bytesPerToken);
     }
 
     private Map<String, Object> chatPayload(String system, String input, Map<String, Object> schema)
@@ -172,10 +173,18 @@ public final class OllamaModelClient implements ReviewModel {
     }
 
     public OllamaModelClient withOutputTokens(int tokens) {
-        return new OllamaModelClient(base, model, context, timeout, thinking, tokens).schemaInPrompt(schemaInPrompt).deadline(deadlineNanos);
+        return new OllamaModelClient(base, model, context, timeout, thinking, tokens).schemaInPrompt(schemaInPrompt)
+                .bytesPerToken(bytesPerToken).deadline(deadlineNanos);
     }
 
     public OllamaModelClient schemaInPrompt(boolean enabled) { schemaInPrompt = enabled; return this; }
+
+    /** Measured requests carried at least 3.1 UTF-8 bytes per prompt token; 1 keeps the legacy one-byte-per-token bound. */
+    public OllamaModelClient bytesPerToken(int bytes) {
+        if (bytes < 1 || bytes > 3) throw new IllegalArgumentException("Bytes per token must be between 1 and 3");
+        bytesPerToken = bytes;
+        return this;
+    }
     public OllamaModelClient deadline(long nanos) { deadlineNanos = nanos; return this; }
 
     private static Long loadMillis(Map<String, Object> response) {
