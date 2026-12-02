@@ -150,6 +150,10 @@ final class CandidateContext {
             var candidate = Json.map(item);
             String path = Json.text(candidate, "file");
             if (heads.containsKey(path)) continue;
+            boolean hasHeadCandidate = candidates.stream().map(Json::map)
+                    .anyMatch(value -> path.equals(value.get("file"))
+                            && !"base".equals(value.get("evidenceSide")));
+            if (!hasHeadCandidate) continue;
             String content;
             try {
                 content = read(path);
@@ -162,7 +166,7 @@ final class CandidateContext {
             var positions = new TreeSet<Integer>();
             for (Object related : candidates) {
                 var finding = Json.map(related);
-                if (!path.equals(finding.get("file"))) continue;
+                if (!path.equals(finding.get("file")) || "base".equals(finding.get("evidenceSide"))) continue;
                 int index = ((Number) finding.get("line")).intValue() - 1;
                 if (index < 0 || index >= lines.length || !lines[index].strip().equals(Json.text(finding, "evidence").strip()))
                     throw new java.io.IOException("Pinned head does not match candidate location");
@@ -228,7 +232,9 @@ final class CandidateContext {
             String path, List<?> candidates, InputFits fitsInput) throws Exception {
         var related = new ArrayList<Integer>();
         for (int i = 0; i < candidates.size(); i++)
-            if (path.equals(Json.map(candidates.get(i)).get("file"))) related.add(i);
+            if (path.equals(Json.map(candidates.get(i)).get("file"))
+                    && !"base".equals(Json.map(candidates.get(i)).get("evidenceSide"))) related.add(i);
+        if (related.isEmpty()) return;
         var head = new LinkedHashMap<String, Object>();
         head.put("complete", false);
         head.put("scope", "Partial excerpts only; absence or occurrence counts cannot be inferred. "

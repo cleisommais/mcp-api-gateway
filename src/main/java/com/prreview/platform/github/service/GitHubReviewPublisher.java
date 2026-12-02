@@ -7,6 +7,7 @@ import com.prreview.platform.github.client.GitHubApiClient;
 import java.io.IOException;
 import java.util.List;
 import java.util.Map;
+import java.util.Objects;
 
 /** Controlled writes stay outside MCP/model tools and reconcile a bot-owned marker. */
 public final class GitHubReviewPublisher {
@@ -222,14 +223,20 @@ public final class GitHubReviewPublisher {
         }
         for (Object item : findings) {
             var finding = Json.map(item);
-            String location = escape(Json.text(finding, "file")) + ":" + finding.get("line");
+            boolean baseEvidence = "base".equals(finding.get("evidenceSide"));
+            String location = escape(Json.text(finding, "file")) + ":" + finding.get("line")
+                    + (baseEvidence ? " (base)" : "");
             if ("github".equals(report.get("platform"))
                     && String.valueOf(report.get("repository")).matches("[A-Za-z0-9_-]+/[A-Za-z0-9_.-]+")
-                    && headSha.matches("[a-fA-F0-9]{40}")) {
+                    && (baseEvidence
+                            ? Objects.equals(finding.get("baseSha"), report.get("baseSha"))
+                                    && String.valueOf(report.get("baseSha")).matches("[a-fA-F0-9]{40}")
+                            : headSha.matches("[a-fA-F0-9]{40}"))) {
                 String encodedPath = java.net.URLEncoder.encode(Json.text(finding, "file"),
                         java.nio.charset.StandardCharsets.UTF_8).replace("+", "%20").replace("%2F", "/");
+                String linkSha = baseEvidence ? String.valueOf(finding.get("baseSha")) : headSha;
                 location = "[" + location + "](https://github.com/" + report.get("repository")
-                        + "/blob/" + headSha + "/" + encodedPath + "#L" + finding.get("line") + ")";
+                        + "/blob/" + linkSha + "/" + encodedPath + "#L" + finding.get("line") + ")";
             }
             String text =
                     "- **"
@@ -238,6 +245,10 @@ public final class GitHubReviewPublisher {
                             + location
                             + " - "
                             + escape(Json.text(finding, "explanation"))
+                            + (baseEvidence
+                                    ? "\n  Base evidence at line " + finding.get("line") + ": “"
+                                            + escape(Json.text(finding, "evidence")) + "”"
+                                    : "")
                             + "\n";
             if (result.length() + text.length() > 55_000) {
                 result.append("\nAdditional findings remain in the saved local report.\n");

@@ -25,12 +25,12 @@ Request up to six pinned-tree searches or file reads using the supplied schema.
 
 Perform an additional discovery pass on the supplied pinned change, not a verification of existing
 candidates. Look for introduced defects the earlier review may have missed, even if it found others.
-The change is in "change.files"; its addedLines mappings are the ONLY finding anchors.
+The change is in "change.files"; its addedLines and removedLines mappings are the ONLY finding anchors.
 The "candidates" array contains retrieval anchors, not defect allegations.
 The existing findings are in "change.existingFindings". Do not repeat, reword or merely confirm them.
 Search for different root causes. Return no additional findings when the earlier review found all
 demonstrable defects. Do not invent a second allegation just to produce a nonempty result.
-Use pinned head context, contracts, callers and tests to establish expected behavior.
+Use pinned head context, contracts, callers and tests to establish expected behavior. For deleted-code findings, cite the exact removedLines entry, use evidenceSide "base", and preserve its base-side line; never fabricate a head-side line.
 Trace changed conditions with concrete inputs, asynchronous state cleanup and resource lifetimes.
 Report a finding only when you can describe the actual trigger, expected versus actual behavior,
 reachable execution path and observable consequence. A correct change returns no findings.
@@ -190,13 +190,24 @@ Return the original review schema, including the claim classifications requested
         var anchors = new ArrayList<Object>();
         for (Object value : Json.list(Json.object(context).get("files"))) {
             var file = Json.map(value);
-            var lines = new TreeMap<>(ReviewEngine.addedLines(Json.text(file, "patch")));
-            var numbers = new ArrayList<>(lines.keySet());
+            String path = Json.text(file, "path");
+            String patch = Json.text(file, "patch");
+            Object rawBaseSha = Json.object(context).get("baseSha");
+            String baseSha = rawBaseSha instanceof String sha ? sha : "";
+            var head = ReviewEngine.addedLines(patch);
+            var base = ReviewEngine.removedLines(patch);
+            var anchorsForFile = new ArrayList<Map<String, Object>>();
+            head.forEach((line, evidence) -> anchorsForFile.add(Map.of(
+                    "file", path, "line", line, "evidence", evidence,
+                    "evidenceSide", "head", "explanation", patch)));
+            base.forEach((line, evidence) -> anchorsForFile.add(Map.of(
+                    "file", path, "line", line, "evidence", evidence,
+                    "evidenceSide", "base", "baseSha", baseSha, "explanation", patch)));
+            var numbers = new ArrayList<Integer>();
+            for (int i = 0; i < anchorsForFile.size(); i++) numbers.add(i);
             if (numbers.isEmpty()) continue;
             for (int index : new java.util.LinkedHashSet<>(List.of(0, numbers.size() / 2, numbers.size() - 1))) {
-                int line = numbers.get(index);
-                anchors.add(Map.of("file", Json.text(file, "path"), "line", line,
-                        "evidence", lines.get(line), "explanation", Json.text(file, "patch")));
+                anchors.add(anchorsForFile.get(index));
                 if (anchors.size() == 20) return anchors;
             }
         }
@@ -218,6 +229,15 @@ Return the original review schema, including the claim classifications requested
             if (!"failed-initial-findings-preserved".equals(batch.get("status"))) continue;
             String reason = "Additional discovery failed (" + batch.get("failure") + "): " + batch.get("failureDetail");
             for (Object path : Json.list(batch.get("files"))) reasons.putIfAbsent(String.valueOf(path), reason);
+        }
+        if (report.get("segmentCoverage") instanceof List<?> segments) {
+            for (Object value : segments) {
+                var segment = Json.map(value);
+                if (reasons.containsKey(segment.get("path")) && "analyzed".equals(segment.get("status"))) {
+                    segment.put("status", "partial");
+                    segment.put("reason", reasons.get(segment.get("path")));
+                }
+            }
         }
         if (report.containsKey("coverage")) {
             var normalized = Json.object(Json.write(report));

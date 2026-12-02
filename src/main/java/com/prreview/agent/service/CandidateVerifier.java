@@ -88,6 +88,8 @@ public final class CandidateVerifier implements ReviewModel {
     private final int inputBytes;
     private final List<Map<String, Object>> batches = new ArrayList<>();
     private final Map<String, Map<String, Object>> lifecycle = new LinkedHashMap<>();
+    private record Segment(String path, List<Integer> added, List<Integer> removed) {}
+    private final Map<Map<String, Object>, List<Segment>> batchSegments = new java.util.IdentityHashMap<>();
     private boolean incomplete;
     private CandidateContext contextReader;
 
@@ -173,9 +175,12 @@ context. Return an empty requests array when nothing more is needed.
 
     static final String VERIFIER_SYSTEM = """
 Independently inspect the SAME pinned change at each candidate location. The candidate list
-contains only file, line, exact evidence, and a concise objective defect claim; it does not contain
+contains file, line, evidenceSide, exact evidence, and a concise objective defect claim; it does not contain
 the primary reviewer's supporting explanation or proposed severity. The claim is an allegation,
 not evidence. Do not infer a defect from the existence of a candidate.
+For evidenceSide "base", the candidate line is a deleted line in the pinned base revision, not a head
+line. Validate its claim against the supplied removedLines anchor and base-side context; never look
+for that deleted text at the same line in the head or invent a head-side coordinate.
 Try to falsify the claim by tracing the actual code, callers, contracts, and outcomes.
 Support a location only if you independently establish a concrete introduced correctness bug.
 If the code is correct, the issue is hypothetical, or expected behavior is unestablished, dispute it.
@@ -203,7 +208,7 @@ occurrences, other otherwise, or uncertain. Independently classify claimNature: 
 defect, test_assertion_change for only removal or weakening of a test assertion, other for other
 claims, or uncertain. Both classifications can apply together.
 For multiple_occurrences supply exactly two full lines from distinct line numbers in the candidate
-file's pinned head, both at column 1. One must be the candidate line and match its evidence exactly;
+file's pinned side, both at column 1. One must be the candidate line and match its evidence exactly;
 the two full lines must match after trimming whitespace. Equal lines alone do not prove duplicate
 definitions or scope: independently establish that they demonstrate the alleged entities and defect.
 If that cannot be established, return uncertain. For runtime supply runtimeEvidence with at least one exact pinned location demonstrating
@@ -264,6 +269,16 @@ other for other claims, or uncertain if unclear. Both classifications are requir
     @Override
     public ModelGeneration generate(String system, String context, Map<String, Object> schema)
             throws Exception {
+        return prepare(system, context, schema).finish();
+    }
+
+    @FunctionalInterface
+    interface Prepared {
+        ModelGeneration finish() throws Exception;
+    }
+
+    /** Completes all primary inference and repair before retaining bounded work for verification. */
+    Prepared prepare(String system, String context, Map<String, Object> schema) throws Exception {
         var generated = classified(primary, system, context, schema);
         Map<String, Object> output;
         try {
@@ -281,15 +296,22 @@ other for other claims, or uncertain if unclear. Both classifications are requir
         List<Map<String, Object>> handoff =
                 primary instanceof DiscoveryReviewer discovery ? discovery.handoff() : List.of();
         var selected = new LinkedHashMap<String, Map<Integer, String>>();
+        var removed = new LinkedHashMap<String, Map<Integer, String>>();
         for (Object value : Json.list(Json.object(context).get("files"))) {
             var file = Json.map(value);
             selected.put(Json.text(file, "path"), ReviewEngine.addedLines(Json.text(file, "patch")));
+            removed.put(Json.text(file, "path"), ReviewEngine.removedLines(Json.text(file, "patch")));
         }
+        Object rawBaseSha = Json.object(context).get("baseSha");
+        String baseSha = rawBaseSha instanceof String sha ? sha : null;
         var record = new LinkedHashMap<String, Object>();
         record.put("primaryFindings", output.get("findings"));
         record.put("files", List.copyOf(selected.keySet()));
         record.put("verifier", verifier.name());
         batches.add(record);
+        batchSegments.put(record, selected.keySet().stream().map(path -> new Segment(path,
+                selected.get(path).keySet().stream().sorted().toList(),
+                removed.get(path).keySet().stream().sorted().toList())).toList());
         var repairs = new ArrayList<Map<String, Object>>();
         record.put("coordinateRepairs", repairs);
         long[] usage = {generated.durationMillis(), generated.promptTokens(), generated.outputTokens()};
@@ -300,7 +322,7 @@ other for other claims, or uncertain if unclear. Both classifications are requir
         try {
             try {
                 var rejected = new ArrayList<Map<String, Object>>();
-                partition(identified, selected, accepted, rejected, repairs, false);
+                partition(identified, selected, removed, baseSha, accepted, rejected, repairs, false);
                 if (!rejected.isEmpty()) {
                     // One structured retry scoped to the rejected candidates; accepted ones are kept as they are.
                     var retry = new LinkedHashMap<String, Object>();
@@ -318,7 +340,7 @@ other for other claims, or uncertain if unclear. Both classifications are requir
                         int before = accepted.candidates.size();
                         var returned = reconcile(Json.list(retried.get("findings")), rejected);
                         var invalidRetry = new ArrayList<Map<String, Object>>();
-                        partition(returned, selected, accepted, invalidRetry, repairs, true);
+                        partition(returned, selected, removed, baseSha, accepted, invalidRetry, repairs, true);
                         for (var original : rejected) {
                             String id = String.valueOf(original.get("candidateId"));
                             if (!accepted.ids.contains(id)) {
@@ -353,25 +375,36 @@ other for other claims, or uncertain if unclear. Both classifications are requir
                 record.put("status", "verification-failed");
                 record.put("failure", unavailable.getCause().getClass().getSimpleName());
                 record.put("failureDetail", unavailable.getMessage());
-                return withheld(output, "Candidate verification incomplete; findings withheld pending further analysis.",
+                var result = withheld(output, "Candidate verification incomplete; findings withheld pending further analysis.",
                         "Changes reviewed; candidate verification remains incomplete.", usage);
+                return () -> result;
             }
             if (accepted.candidates.isEmpty()) {
                 if (record.containsKey("unrecoveredCandidates")) {
                     record.put("status", "invalid-primary-withheld");
                     record.put("failureDetail", record.get("primaryFailureDetail"));
-                    return withheld(base, "Primary evidence validation failed; candidates withheld pending further analysis.",
+                    var result = withheld(base, "Primary evidence validation failed; candidates withheld pending further analysis.",
                             "Changes reviewed; primary candidate evidence requires further analysis.", usage);
+                    return () -> result;
                 }
                 record.put("status", record.containsKey("unanchoredCandidates")
                         ? "published-unanchored" : "no-candidates; verifier not called");
                 var clean = new LinkedHashMap<>(base);
                 clean.put("findings", List.of());
-                return generation(clean, usage);
+                var result = generation(clean, usage);
+                return () -> result;
             }
-            return verify(base, accepted, handoff, record, context, usage);
+            var preparedOutput = base;
+            record.put("status", "awaiting-verification");
+            return () -> {
+                try {
+                    return verify(preparedOutput, accepted, handoff, record, context, usage);
+                } finally {
+                    finishLifecycle(record, accepted);
+                }
+            };
         } finally {
-            finishLifecycle(record, accepted);
+            if (!"awaiting-verification".equals(record.get("status"))) finishLifecycle(record, accepted);
         }
     }
 
@@ -510,7 +543,8 @@ other for other claims, or uncertain if unclear. Both classifications are requir
     }
 
     /** Validates each primary candidate independently; invalid ones are rejected without affecting the rest. */
-    private void partition(List<?> findings, Map<String, Map<Integer, String>> selected, Accepted accepted,
+    private void partition(List<?> findings, Map<String, Map<Integer, String>> selected,
+            Map<String, Map<Integer, String>> removed, String baseSha, Accepted accepted,
             List<Map<String, Object>> rejected, List<Map<String, Object>> repairs, boolean retry)
             throws PinnedHeadUnavailable {
         for (int i = 0; i < findings.size(); i++) {
@@ -525,12 +559,16 @@ other for other claims, or uncertain if unclear. Both classifications are requir
                 nature = rawNature instanceof String text ? text : "";
                 Map<String, Object> repair = null;
                 try {
-                    ReviewEngine.validateFinding(candidate, selected);
+                    var validated = ReviewEngine.validateFinding(candidate, selected, removed, baseSha);
+                    candidate.put("evidenceSide", validated.evidenceSide());
+                    if ("base".equals(validated.evidenceSide())) candidate.put("baseSha", baseSha);
                 } catch (IllegalArgumentException invalid) {
+                    if ("base".equals(candidate.get("evidenceSide"))) throw invalid;
                     repair = contextReader == null ? null
                             : repairCoordinate(candidate, selected, i, contextReader.canProveLine());
                     if (repair == null) throw invalid;
-                    ReviewEngine.validateFinding(candidate, selected);
+                    var validated = ReviewEngine.validateFinding(candidate, selected, removed, baseSha);
+                    candidate.put("evidenceSide", validated.evidenceSide());
                     if (retry) {
                         repair = new LinkedHashMap<>(repair);
                         repair.put("retry", true);
@@ -813,6 +851,9 @@ An omitted candidate remains unresolved and will be preserved by the application
             return generation(verifiedOutput, usage);
         } catch (InterruptedException interrupted) {
             incomplete = true;
+            record.put("status", "verification-failed");
+            record.put("failure", interrupted.getClass().getSimpleName());
+            record.put("failureDetail", "Verification interrupted; primary candidates preserved.");
             throw interrupted;
         } catch (Exception error) {
             record.put("failure", error.getClass().getSimpleName());
@@ -1066,6 +1107,7 @@ If you cannot establish a verdict with such evidence, return uncertain.
         var itemProperties = new LinkedHashMap<>(Json.map(item.get("properties")));
         itemProperties.put("claimType", Map.of("type", "string", "enum", CLAIM_TYPES));
         itemProperties.put("claimNature", Map.of("type", "string", "enum", CLAIM_NATURES));
+        itemProperties.put("evidenceSide", Map.of("type", "string", "enum", List.of("head", "base")));
         var required = new ArrayList<>(Json.list(item.get("required")));
         required.add("claimType");
         required.add("claimNature");
@@ -1079,11 +1121,10 @@ If you cannot establish a verdict with such evidence, return uncertain.
 
     private static Map<String, Object> blindCandidate(Object value) {
         var finding = Json.map(value);
-        return Map.of(
-                "file", Json.text(finding, "file"),
-                "line", finding.get("line"),
-                "evidence", Json.text(finding, "evidence"),
-                "claim", Json.text(finding, "claim"));
+        var blind = new LinkedHashMap<String, Object>();
+        for (String field : List.of("file", "line", "evidence", "claim", "evidenceSide", "baseSha"))
+            if (finding.containsKey(field)) blind.put(field, finding.get(field));
+        return blind;
     }
 
     private boolean recall() {
@@ -1151,6 +1192,7 @@ If you cannot establish a verdict with such evidence, return uncertain.
         if (incomplete) {
             if ("complete".equals(report.get("status"))) report.put("status", "partial");
             var reasons = new LinkedHashMap<String, String>();
+            var segmentReasons = new LinkedHashMap<Segment, String>();
             for (var batch : batches) {
                 var lost = new ArrayList<Object>(Json.list(batch.getOrDefault("unrecoveredCandidates", List.of())));
                 lost.addAll(Json.list(batch.getOrDefault("incompleteCandidates", List.of())));
@@ -1170,7 +1212,20 @@ If you cannot establish a verdict with such evidence, return uncertain.
                         if (Json.map(value).get("file") instanceof String path) paths.add(path);
                 }
                 for (String path : paths) reasons.merge(path, reason, (left, right) -> left.equals(right) ? left : left + "; " + right);
+                for (var segment : batchSegments.getOrDefault(batch, List.of()))
+                    if (paths.contains(segment.path())) segmentReasons.put(segment, reason);
             }
+            if (report.get("segmentCoverage") instanceof List<?> segments)
+                for (Object value : segments) {
+                    var item = Json.map(value);
+                    var segment = new Segment(String.valueOf(item.get("path")),
+                            Json.list(item.get("addedLines")).stream().map(number -> ((Number) number).intValue()).toList(),
+                            Json.list(item.get("removedLines")).stream().map(number -> ((Number) number).intValue()).toList());
+                    if ("analyzed".equals(item.get("status")) && segmentReasons.containsKey(segment)) {
+                        item.put("status", "partial");
+                        item.put("reason", segmentReasons.get(segment));
+                    }
+                }
             var normalized = Json.object(Json.write(report));
             var coverage = Json.list(normalized.get("coverage"));
             var fileReviews = Json.map(normalized.getOrDefault("fileReviews", Map.of()));

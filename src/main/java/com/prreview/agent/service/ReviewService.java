@@ -24,7 +24,7 @@ import java.util.concurrent.TimeUnit;
 /** One review's explicit provider choice, shared call/deadline budget and optional verifier. */
 public final class ReviewService implements AutoCloseable {
     private final Map<String, String> env;
-    private final String platform, repository, mode;
+    private final String platform, repository, mode, executionMode;
     private final List<Map<String, Object>> attempts = new ArrayList<>();
     private final List<Object> providers = new ArrayList<>();
     private final java.util.concurrent.ExecutorService execution =
@@ -76,6 +76,9 @@ public final class ReviewService implements AutoCloseable {
         mode = value("REVIEW_MODE", "single");
         if (!List.of("single", "verified").contains(mode))
             throw new IllegalArgumentException("REVIEW_MODE must be single or verified");
+        executionMode = value("REVIEW_EXECUTION_MODE", "phase-separated");
+        if (!List.of("phase-separated", "per-batch").contains(executionMode))
+            throw new IllegalArgumentException("REVIEW_EXECUTION_MODE must be phase-separated or per-batch");
         maxCalls = integer("REVIEW_MAX_MODEL_CALLS", 300, 1, 1000);
         int seconds = integer("REVIEW_TOTAL_SECONDS", 3600, 1, 7200);
         deadline = System.nanoTime() + TimeUnit.SECONDS.toNanos(seconds);
@@ -441,12 +444,13 @@ public final class ReviewService implements AutoCloseable {
                                 output,
                                 integer("REVIEW_FILES_PER_BATCH", 1, 1, 1000),
                                 overviewModel != null)
-                        .review(source, model);
+                        .review(source, snapshot, model, verified != null && executionMode.equals("phase-separated"));
         if (verified != null) verified.annotate(report);
         cleanAuditor.annotate(report);
         if (discoveryReviewer != null) discoveryReviewer.annotate(report);
         if (overviewModel != null) summarize(report);
         report.put("reviewMode", mode);
+        report.put("reviewExecutionMode", verified == null ? "per-batch" : executionMode);
         report.put("jsonRetries", List.copyOf(jsonRetries));
         report.put(
                 "inference",

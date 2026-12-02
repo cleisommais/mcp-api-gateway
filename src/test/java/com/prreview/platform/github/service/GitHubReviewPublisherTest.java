@@ -96,6 +96,70 @@ public class GitHubReviewPublisherTest {
     }
 
     @Test
+    void rendersDeletionEvidenceAgainstTheValidatedBaseRevision() {
+        var rich = new LinkedHashMap<String, Object>(report());
+        var job = job();
+        rich.put("platform", "github");
+        rich.put("repository", job.repository());
+        rich.put("baseSha", job.baseSha());
+        rich.put("headSha", job.headSha());
+        rich.put("findings", List.of(Map.of(
+                "file", "Gone.java", "line", 4, "severity", "HIGH",
+                "evidenceSide", "base", "baseSha", job.baseSha(), "evidence", "old();",
+                "explanation", "Removing this call leaves the resource open.")));
+
+        String body = GitHubReviewPublisher.summary(job, rich, "marker");
+        assertTrue(body.contains("/blob/" + job.baseSha() + "/Gone.java#L4"));
+        assertTrue(body.contains("Gone.java:4 (base)"));
+        assertTrue(body.contains("Base evidence at line 4:"));
+        assertTrue(body.contains("old\\(\\);"));
+        assertFalse(body.contains("/blob/" + job.headSha() + "/Gone.java#L4"));
+    }
+
+    @Test
+    void publishesDeletedLineCommentsOnTheLeftSide() throws Exception {
+        var job = job();
+        var submitted = new java.util.concurrent.atomic.AtomicReference<Map<String, Object>>();
+        var server = HttpServer.create(new InetSocketAddress("127.0.0.1", 0), 0);
+        server.createContext("/", exchange -> {
+            String path = exchange.getRequestURI().getPath();
+            Object response;
+            if (exchange.getRequestMethod().equals("GET") && path.endsWith("/comments")) {
+                response = List.of();
+            } else if (exchange.getRequestMethod().equals("GET")) {
+                response = Map.of("state", "open", "draft", false,
+                        "head", Map.of("sha", job.headSha()),
+                        "base", Map.of("sha", job.baseSha(), "ref", job.baseBranch()));
+            } else {
+                submitted.set(Json.object(new String(exchange.getRequestBody().readAllBytes(),
+                        java.nio.charset.StandardCharsets.UTF_8)));
+                response = Map.of("id", 1);
+            }
+            byte[] bytes = Json.write(response).getBytes(java.nio.charset.StandardCharsets.UTF_8);
+            exchange.sendResponseHeaders(200, bytes.length);
+            try (var output = exchange.getResponseBody()) { output.write(bytes); }
+        });
+        server.start();
+        try {
+            var api = new GitHubApiClient(URI.create("http://127.0.0.1:" + server.getAddress().getPort() + "/"),
+                    new GitHubApiClient.Credential() {
+                        @Override public String token(String repository) { return "synthetic"; }
+                        @Override public String actor() { return "poc[bot]"; }
+                    });
+            var finding = Map.<String, Object>of(
+                    "file", "Gone.java", "line", 4, "severity", "HIGH",
+                    "evidenceSide", "base", "baseSha", job.baseSha(),
+                    "evidence", "old();", "explanation", "Deleted call causes a failure.");
+            new GitHubInlinePublisher(api).publish(job, Map.of("findings", List.of(finding)));
+            var inline = Json.map(Json.list(submitted.get().get("comments")).getFirst());
+            assertEquals("LEFT", inline.get("side"));
+            assertEquals(4, inline.get("line"));
+        } finally {
+            server.stop(0);
+        }
+    }
+
+    @Test
     void partialSummaryExplainsCoverageLimitsAndInferenceFailure() {
         var partial = new LinkedHashMap<>(report());
         partial.put("status", "partial");

@@ -1,0 +1,9 @@
+[
+  {
+    "filename": "src/demo/ArrayTotals.java",
+    "status": "modified",
+    "additions": 7,
+    "deletions": 0,
+    "patch": "@@ -7,0 +8,7 @@\n+    public static int countPositive(int[] values) {\n+        int count = 0;\n+        for (int value : values) {\n+            if (value > 0) count++;\n+        }\n+        return count;\n+    }"
+  }
+]

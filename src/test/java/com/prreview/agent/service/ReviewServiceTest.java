@@ -47,6 +47,7 @@ public class ReviewServiceTest {
             assertEquals(3, calls.get());
             assertEquals("partial", report.get("status"));
             assertEquals("partial", Json.map(Json.list(report.get("coverage")).getFirst()).get("status"));
+            assertEquals("partial", Json.map(Json.list(report.get("segmentCoverage")).getFirst()).get("status"));
             assertTrue(Json.list(report.get("findings")).isEmpty());
             var batch = Json.map(Json.list(Json.map(report.get("discoveryPass")).get("batches")).getFirst());
             assertEquals("failed-initial-findings-preserved", batch.get("status"));
@@ -56,6 +57,34 @@ public class ReviewServiceTest {
                     attempts.stream().map(Json::map).map(item -> item.get("role")).toList());
         } finally {
             server.stop(0);
+        }
+    }
+
+    @Test
+    void reviewUsesOneSnapshotForPreparationAndTheModel() throws Exception {
+        var delegate = source();
+        var snapshots = new AtomicInteger();
+        var source = new ChangeSource() {
+            public ChangeSnapshot snapshot() throws Exception {
+                if (snapshots.incrementAndGet() != 1) throw new AssertionError("snapshot read twice");
+                return delegate.snapshot();
+            }
+            public String fileAtCommit(String sha, String path) throws Exception {
+                assertTrue(List.of("a".repeat(40), "b".repeat(40)).contains(sha));
+                return delegate.fileAtCommit(sha, path);
+            }
+            public boolean isCurrent(ChangeSnapshot snapshot) throws Exception { return delegate.isCurrent(snapshot); }
+            public void close() { delegate.close(); }
+        };
+        var model = new com.prreview.domain.port.ReviewModel() {
+            public String name() { return "fixture"; }
+            public com.prreview.domain.model.ModelGeneration generate(String system, String input, Map<String, Object> schema) {
+                return new com.prreview.domain.model.ModelGeneration("{\"summary\":\"OK\",\"findings\":[]}", 1, 1, 1);
+            }
+        };
+        try (var session = new ReviewService(Map.of(), "github", "owner/repo", model)) {
+            assertEquals("complete", session.review(source).get("status"));
+            assertEquals(1, snapshots.get());
         }
     }
 

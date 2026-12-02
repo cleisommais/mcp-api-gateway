@@ -48,6 +48,32 @@ class DiscoveryReviewerTest {
         return context;
     }
 
+    @Test
+    void discoveryAnchorsDeletedLinesToThePinnedBaseSide() throws Exception {
+        String baseSha = "a".repeat(40);
+        String change = Json.write(Map.of(
+                "baseSha", baseSha, "headSha", "b".repeat(40),
+                "files", List.of(Map.of("path", "A.java", "status", "modified",
+                        "patch", "@@ -1 +1 @@\n-old();\n+new();",
+                        "addedLines", Map.of(1, "new();"), "removedLines", Map.of(1, "old();")))));
+        var calls = new AtomicInteger();
+        var reviewer = new DiscoveryReviewer(model((system, input) -> output(List.of())),
+                model((system, input) -> {
+                    if (calls.getAndIncrement() == 0) {
+                        assertTrue(input.contains("\"evidenceSide\":\"base\""));
+                        assertTrue(input.contains("\"baseSha\":\"" + baseSha + "\""));
+                        assertTrue(input.contains("\"evidence\":\"old();\""));
+                        return new ModelGeneration(Json.write(Map.of("requests", List.of())), 1, 1, 1);
+                    }
+                    assertTrue(system.contains("removedLines"));
+                    assertTrue(input.contains("\"evidenceSide\":\"base\""));
+                    return output(List.of());
+                }));
+        reviewer.setSource(new CandidateContext(path -> "new();"));
+        reviewer.generate("review", change, ReviewEngine.SCHEMA);
+        assertEquals(2, calls.get());
+    }
+
     @Test void investigatesAndDiscoversEvenWithAnExistingCandidateWithoutLosingIt() throws Exception {
         var calls = new AtomicInteger();
         var first = finding(1, "broken();");

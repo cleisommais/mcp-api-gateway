@@ -17,6 +17,37 @@ import java.util.Set;
 import java.util.concurrent.atomic.AtomicInteger;
 
 public class CandidateVerifierTest {
+    @Test
+    void preservesValidatedBaseEvidenceThroughCandidateLifecycle() throws Exception {
+        var deleted = new java.util.LinkedHashMap<>(finding);
+        deleted.put("line", 1);
+        deleted.put("evidence", "old();");
+        deleted.put("evidenceSide", "base");
+        deleted.put("claim", "Removing the call leaves the resource open.");
+        String baseSha = "a".repeat(40);
+        String context = Json.write(Map.of(
+                "repository", "owner/repo", "number", 1, "baseSha", baseSha,
+                "headSha", "b".repeat(40),
+                "files", List.of(Map.of("path", "A.java", "status", "modified",
+                        "patch", "@@ -1 +0,0 @@\n-old();", "addedLines", Map.of(), "removedLines", Map.of(1, "old();")))));
+        var verifier = new CandidateVerifier(model(primary(List.of(deleted))), model(decision("uncertain")), 8192);
+        verifier.setPublicationGate("recall");
+        var generated = verifier.generate("review", context, ReviewEngine.SCHEMA);
+        var output = Json.object(generated.content());
+        var accepted = Json.map(Json.list(output.get("findings")).getFirst());
+        assertEquals("base", accepted.get("evidenceSide"));
+        assertEquals(baseSha, accepted.get("baseSha"));
+        assertEquals(1, accepted.get("line"));
+
+        var report = new java.util.LinkedHashMap<String, Object>();
+        report.put("status", "complete");
+        report.put("findings", output.get("findings"));
+        verifier.annotate(report);
+        var lifecycle = Json.map(Json.list(report.get("candidateLifecycle")).getFirst());
+        assertEquals("published-unverified", lifecycle.get("status"));
+        assertEquals(true, Json.map(report.get("candidateLifecycleSummary")).get("allAccountedFor"));
+    }
+
     @Test void invalidRootAndDuplicateCandidatesStillHaveExplicitLifecycleOutcomes() throws Exception {
         var duplicate=new CandidateVerifier(model(primary(List.of(finding,finding))),model(decision("supported")),3096);
         var report=run(duplicate);
@@ -180,7 +211,7 @@ public class CandidateVerifierTest {
         candidate.put("claim", "FooSymbol fails when invoked.");
         candidate.put("explanation", "FooSymbol causes a failure.");
         var blind = Map.of("file", "A.java", "line", 2, "evidence", evidence,
-                "claim", "FooSymbol fails when invoked.");
+                "claim", "FooSymbol fails when invoked.", "evidenceSide", "head");
         var legacyPayload = Map.of("change", Json.object(context), "candidates", List.of(blind),
                 "pinnedHeadContext", Map.of("A.java", Map.of("complete", true, "content", source)),
                 "pinnedRelatedContext", Map.of(), "pinnedContractOperations", List.of());
@@ -227,7 +258,7 @@ public class CandidateVerifierTest {
         String context = Json.write(Map.of("files", List.of(Map.of(
                 "path", "A.java", "patch", PATCH))));
         var blind = Map.of("file", "A.java", "line", 1, "evidence", "broken();",
-                "claim", finding.get("claim"));
+                "claim", finding.get("claim"), "evidenceSide", "head");
         var formerlyAllowed = Map.of("change", Json.object(context), "candidates", List.of(blind),
                 "pinnedHeadContext", Map.of("A.java", Map.of("complete", true, "content", head)),
                 "pinnedRelatedContext", Map.of(), "pinnedContractOperations", List.of(),
@@ -821,7 +852,7 @@ public class CandidateVerifierTest {
                                 Json.map(Json.list(change.get("files")).getFirst()).get("patch"));
                         var blindCandidate = Json.map(Json.list(payload.get("candidates")).getFirst());
                         assertEquals(
-                                Set.of("file", "line", "evidence", "claim"),
+                                Set.of("file", "line", "evidence", "claim", "evidenceSide"),
                                 blindCandidate.keySet());
                         assertEquals(
                                 "Calling the changed method with a valid input returns the wrong result.",

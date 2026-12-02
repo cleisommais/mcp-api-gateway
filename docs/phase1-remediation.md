@@ -1,6 +1,6 @@
 # Phase 1 implementation report
 
-December 2, 2026. Implements the five deterministic defects from the [technical audit](../reports/audit/2026-12-02/ai-pr-review-audit.html). Changes are in the local working tree and are not deployed. Phase 2 has not started.
+December 2, 2026. Implements the five deterministic defects from the [technical audit](../reports/audit/2026-12-02/ai-pr-review-audit.html). Phase 1 changes are in the local working tree and are not deployed. Phase 2 is documented separately in the [Phase 2 implementation report](phase2-remediation.md).
 
 ## Before and after
 
@@ -90,7 +90,7 @@ The existing MCP tool names, input schemas, catalog identities and pinned SHA/in
 
 The existing `complete` flag is false when repository files were excluded. Reasons include file-size-limit, search-policy, index-budget, binary-content, invalid-utf8 and blob-unavailable-or-invalid. Diagnostics list at most 100 exclusions with a total and truncation flag. Existing snippet and envelope limits still apply. Scope inconsistencies cannot assert complete coverage. Responses from older servers that omit scope remain readable, but their completeness is downgraded for absence reasoning.
 
-Model-facing lookup context exposes repository completeness and the indexed scope/exclusions. Integrity checks for indexed blobs, exact pinned excerpts and candidate evidence are retained. No new retrieval-before-discovery stage was added.
+Model-facing lookup context exposes repository completeness and the indexed scope/exclusions. Integrity checks for indexed blobs, exact pinned excerpts and candidate evidence are retained. In the Phase 1 implementation, no retrieval-before-discovery stage was added; Phase 2 adds bounded changed-file context preparation, as documented in the [Phase 2 report](phase2-remediation.md).
 
 ## Test execution and evidence
 
@@ -155,12 +155,12 @@ The running application image remains `review-20261130.5`. No live PR comment wa
 Remaining limits:
 
 - Semantic model accuracy, true/false finding rates and hardware capacity were not benchmarked anew. Captured capability fixtures establish request compatibility, not quality.
-- The existing primary/audit/context/verification ordering remains. No pre-discovery context retrieval, independent discovery agents or redesigned verification pipeline was implemented.
-- Deletion-only finding representation, richer dependencies, semantic counter-evidence quality and classification-gate tradeoffs remain for separate evaluation.
+- The existing primary/audit/context/verification ordering remained at Phase 1. Phase 2 adds pre-discovery context preparation and phase-separated verified-mode scheduling; independent discovery agents are not introduced.
+- Phase 1 did not represent deletion-side findings. Phase 2 adds explicit base-side anchors, while semantic counter-evidence quality, broader dependency analysis and classification-gate tradeoffs remain for separate evaluation.
 - Future candidate-dependent verification context can still be too large or unavailable. Such cases retain explicit failure/unverified/partial outcomes according to the selected policy; they are not forced into success.
 - Conservative byte budgeting and reserving recovery space can reduce useful input capacity. It deliberately favors dispatch reliability over unmeasured tokenizer estimates.
 - Thinking can still exhaust any finite generation cap. Recovery is bounded; cap exhaustion and deadline/call limits remain visible. A complete report does not prove bug-free code.
 - Search exclusions and diagnostic truncation limit absence conclusions. Existing response-envelope limits can still reject oversized diagnostics explicitly.
 - Application output ceilings and native context metadata do not establish an undocumented provider-specific maximum answer length. Configure smaller model-policy ceilings when needed and evaluate real inference separately.
 
-Phase 1 establishes deterministic accounting and request handling. Phase 2 remains unimplemented and requires separate quality evaluation.
+Phase 1 establishes deterministic accounting and request handling. Phase 2 adds bounded context preparation, semantic grouping, phase-separated verified-mode scheduling and base-side deletion evidence; see the [Phase 2 report](phase2-remediation.md). Semantic quality and the requested quality thresholds still require separate local-inference evaluation.

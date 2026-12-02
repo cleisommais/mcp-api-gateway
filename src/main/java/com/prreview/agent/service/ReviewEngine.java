@@ -30,16 +30,14 @@ Compare before and after behavior, including interactions between files. Do not 
 missing tests, speculative requirements, or pre-existing issues. A correct change can have zero findings.
 Do not invent a Java version or deployment constraint absent from repository configuration.
 Keep the summary, claims and explanations concise. Omit observations about correct or unchanged code.
-Report an underlying defect once, at its most actionable added line; do not repeat it in callers and callees.
+Report an underlying defect once, at its most actionable changed line; do not repeat it in callers and callees.
 Return exactly one JSON object with keys "summary" (a brief string) and "findings" (an array).
 A clean change must return {"summary":"No introduced correctness bugs found.","findings":[]}.
 Match the supplied schema. Each finding must include a concise, falsifiable "claim" stating the
 specific observable defect and trigger, separately from "explanation", which gives the supporting
 causal reasoning and impact. Do not copy the explanation into the claim. Each finding must identify
-an ADDED line in the supplied patch, quote that complete code line as evidence (without the diff +
-prefix), and explain a concrete failure caused by this change. Use the exact repository-relative
-path and new-file line.
-Each file includes an addedLines mapping from valid new-file line numbers to their exact code.
+an ADDED line or DELETED line in the supplied patch and quote that complete code line as evidence. Use evidenceSide "head" for additions and "base" for deletions; the line number is from that side of the pinned patch. Never invent a head-side line for deleted code.
+Each file includes addedLines and removedLines mappings from valid side-specific line numbers to exact code.
 Select line and evidence from that mapping; do not count lines in the patch or full-file string.
 No markdown fences. Do not fabricate access to other files. Never execute code or request writes.
 """;
@@ -101,9 +99,11 @@ No markdown fences. Do not fabricate access to other files. Never execute code o
                                                             "explanation",
                                                             Map.of("type", "string"),
                                                             "evidence",
-                                                            Map.of("type", "string"))))));
+                                                            Map.of("type", "string"),
+                                                            "evidenceSide",
+                                                            Map.of("type", "string", "enum", List.of("head", "base")))))));
     private static final Pattern HUNK =
-            Pattern.compile("^@@ -\\d+(?:,\\d+)? \\+(\\d+)(?:,\\d+)? @@.*");
+            Pattern.compile("^@@ -(\\d+)(?:,(\\d+))? \\+(\\d+)(?:,(\\d+))? @@.*");
     private final int byteBudget;
     private final int requestedContext;
     private final int maxBatches;
@@ -164,8 +164,21 @@ runtime semantics; a managed-language exception alone is not memory corruption.
     }
 
     public Map<String, Object> review(ChangeSource source, ReviewModel model) throws Exception {
+        return review(source, source.snapshot(), model);
+    }
+
+    Map<String, Object> review(ChangeSource source, ChangeSnapshot snapshot, ReviewModel model) throws Exception {
+        return review(source, snapshot, model, false);
+    }
+
+    private record PreparedBatch(int number, List<FileChange> files, List<Map<String, Object>> data,
+            CandidateVerifier.Prepared verification) {}
+
+    Map<String, Object> review(ChangeSource source, ChangeSnapshot snapshot, ReviewModel model,
+            boolean phaseSeparated) throws Exception {
+        if (phaseSeparated && !(model instanceof CandidateVerifier))
+            throw new IllegalArgumentException("Phase separation requires candidate verification");
         long started = System.nanoTime();
-        var snapshot = source.snapshot();
         var coverage = new LinkedHashMap<String, Coverage>();
         var pending = new ArrayList<FileChange>();
         var warnings = new ArrayList<String>();
@@ -176,6 +189,12 @@ runtime semantics; a managed-language exception alone is not memory corruption.
         var segmented = new LinkedHashMap<String, Integer>();
         var descriptions = new LinkedHashMap<String, List<String>>();
         var contentCache = new HashMap<String, String>();
+        var preparation = new ArrayList<Map<String, Object>>();
+        var contextUse = new ArrayList<Map<String, Object>>();
+        var segmentRecords = new java.util.IdentityHashMap<FileChange, Map<String, Object>>();
+        var segmentCoverage = new ArrayList<Map<String, Object>>();
+        var heads = new HashMap<String, String>();
+        int preparedBytes = 0, preparedReads = 0;
         long promptTokens = 0, outputTokens = 0, inferenceMillis = 0;
         if (!snapshot.enumerationComplete())
             warnings.add(
@@ -183,12 +202,41 @@ runtime semantics; a managed-language exception alone is not memory corruption.
                             + " mismatch");
         // Spend bounded review capacity on executable behavior before documentation.
         var orderedFiles = new ArrayList<>(snapshot.files());
-        orderedFiles.sort(java.util.Comparator.comparingInt(file -> switch (file.category()) {
+        orderedFiles.sort(java.util.Comparator.<FileChange>comparingInt(file -> switch (file.category()) {
             case "documentation" -> 3;
             case "test" -> 2;
             case "configuration" -> 1;
             default -> 0;
-        }));
+        }).thenComparing(FileChange::path));
+        // Only changed, complete Java files are prefetched, with fixed read and retention limits.
+        // This happens before the first model/discovery call; no repository enumeration is performed.
+        for (var file : orderedFiles) {
+            if (!file.path().endsWith(".java") || "generated".equals(file.category())
+                    || !file.patchComplete() || "removed".equals(file.status())) continue;
+            String status;
+            if (preparedReads >= 64 || preparedBytes >= 512 * 1024) status = "read-limit";
+            else {
+                preparedReads++;
+                try {
+                    String content = source.fileAtCommit(snapshot.headSha(), file.path());
+                    int size = bytes(content);
+                    if (size > 64 * 1024 || preparedBytes + size > 512 * 1024) status = "retention-limit";
+                    else {
+                        heads.put(file.path(), content);
+                        contentCache.put(snapshot.headSha() + ":" + file.path(), content);
+                        preparedBytes += size;
+                        status = "included";
+                    }
+                } catch (InterruptedException interrupted) {
+                    throw interrupted;
+                } catch (Exception unavailable) {
+                    status = "unavailable";
+                }
+            }
+            preparation.add(Map.of("path", file.path(), "sha", snapshot.headSha(), "status", status,
+                    "purpose", "heuristic-relationships-and-optional-context"));
+        }
+        var planner = new SemanticBatchPlanner(orderedFiles, heads);
         for (var file : orderedFiles) {
             if ("generated".equals(file.category()))
                 coverage.put(
@@ -214,10 +262,12 @@ runtime semantics; a managed-language exception alone is not memory corruption.
                         throw new IllegalArgumentException("Cannot serialize patch segment", error);
                     }
                 });
-                if (parts.isEmpty())
+                if (parts.isEmpty()) {
                     coverage.put(file.path(), new Coverage(file.path(), "pending",
                             "Patch cannot be segmented within the context byte budget; a source line exceeds the budget or the diff is unsupported"));
-                else {
+                    registerSegment(file, segmentRecords, segmentCoverage);
+                    segmentStatus(segmentRecords, file, "pending", "Patch cannot be segmented within the context budget");
+                } else {
                     segmented.put(file.path(), parts.size());
                     warnings.add(file.path() + ": patch split into " + parts.size()
                             + " segments; interactions across segments may require human review");
@@ -228,70 +278,143 @@ runtime semantics; a managed-language exception alone is not memory corruption.
         int batches = 0;
         int activeFilesPerBatch = filesPerBatch;
         var patchesOnly = new java.util.HashSet<String>();
-        while (!pending.isEmpty() && batches < maxBatches) {
-            var batch = new ArrayList<FileChange>();
-            var data = new ArrayList<Map<String, Object>>();
-            for (var file : List.copyOf(pending)) {
-                // One segment per path in a batch keeps evidence validation unambiguous.
-                if (batch.stream().anyMatch(selected -> selected.path().equals(file.path()))) continue;
-                var entry = entry(file);
-                var trial = new ArrayList<>(data);
-                trial.add(entry);
-                if (requestFits(snapshot, trial, model)) {
-                    data.add(entry);
-                    batch.add(file);
-                    pending.remove(file);
-                    if (batch.size() >= activeFilesPerBatch) break;
-                }
-            }
-            if (batch.isEmpty()) break;
-            batches++;
-            // Supplement patches with immutable full-file context when it fits. Failure never hides
-            // the patch.
-            for (int i = 0; i < Math.min(batch.size(), 4); i++) {
-                var file = batch.get(i);
-                if (patchesOnly.contains(file.path())) continue;
-                if ("removed".equals(file.status())) continue;
-                if ("added".equals(file.status()) && !segmented.containsKey(file.path())) continue;
-                try {
-                    String content = cachedContent(source, snapshot.headSha(), file.path(), contentCache);
-                    var enriched = new LinkedHashMap<>(data.get(i));
-                    enriched.put("headContent", content);
+        for (var file : pending) registerSegment(file, segmentRecords, segmentCoverage);
+        var batchRelationships = new ArrayList<Map<String, Object>>();
+        // At most maxBatches bounded requests are retained; inference remains strictly sequential.
+        var preparedBatches = new java.util.ArrayDeque<PreparedBatch>();
+        boolean planningStopped = false;
+        while (true) {
+            boolean verifying = pending.isEmpty() || batches >= maxBatches || planningStopped;
+            if (verifying && preparedBatches.isEmpty()) break;
+            List<FileChange> batch;
+            List<Map<String, Object>> data;
+            CandidateVerifier.Prepared prepared = null;
+            int batchNumber;
+            if (verifying) {
+                var next = preparedBatches.removeFirst();
+                batch = next.files();
+                data = next.data();
+                prepared = next.verification();
+                batchNumber = next.number();
+            } else {
+                batch = new ArrayList<>();
+                data = new ArrayList<>();
+                var pendingCandidates = new ArrayList<>(pending);
+                while (!pendingCandidates.isEmpty()) {
+                    if (!batch.isEmpty()) pendingCandidates.sort(java.util.Comparator
+                            .<FileChange>comparingInt(file -> relationshipScore(planner, batch, file)).reversed()
+                            .thenComparingInt(pending::indexOf));
+                    var file = pendingCandidates.removeFirst();
+                    // One segment per path in a batch keeps evidence validation unambiguous.
+                    if (batch.stream().anyMatch(selected -> selected.path().equals(file.path()))) continue;
+                    var entry = entry(file);
                     var trial = new ArrayList<>(data);
-                    trial.set(i, enriched);
-                    if (requestFits(snapshot, trial, model)) data.set(i, enriched);
-                    else
-                        warnings.add(
-                                file.path()
-                                        + ": full-file context omitted to preserve the patch"
-                                        + " budget");
-                } catch (Exception error) {
-                    warnings.add(
-                            file.path()
-                                    + ": extra context unavailable; review uses the patch only");
-                }
-                if (!"added".equals(file.status())) {
-                    try {
-                        var enriched = new LinkedHashMap<>(data.get(i));
-                        enriched.put("baseContent", cachedContent(source, snapshot.baseSha(), file.path(), contentCache));
-                        var trial = new ArrayList<>(data);
-                        trial.set(i, enriched);
-                        if (requestFits(snapshot, trial, model)) data.set(i, enriched);
-                        else warnings.add(file.path() + ": full base-file context omitted to preserve the patch budget");
-                    } catch (Exception error) {
-                        warnings.add(file.path() + ": base-file context unavailable; before/after comparison uses the patch");
+                    trial.add(entry);
+                    if (requestFits(snapshot, trial, model)) {
+                        for (var selected : batch) {
+                            String reason = planner.relationship(selected.path(), file.path());
+                            if (!reason.isEmpty()) batchRelationships.add(Map.of("batch", batches + 1,
+                                    "files", List.of(selected.path(), file.path()), "relationship", reason));
+                        }
+                        data.add(entry);
+                        batch.add(file);
+                        for (int i = 0; i < pending.size(); i++) {
+                            if (pending.get(i) == file) { pending.remove(i); break; }
+                        }
+                        if (batch.size() >= activeFilesPerBatch) break;
                     }
                 }
+                if (batch.isEmpty()) {
+                    planningStopped = true;
+                    continue;
+                }
+                batches++;
+                batchNumber = batches;
+                // Supplement patches with immutable full-file context when it fits. Failure never hides
+                // the patch.
+                for (int i = 0; i < Math.min(batch.size(), 4); i++) {
+                    var file = batch.get(i);
+                    if (patchesOnly.contains(file.path())) {
+                        contextUse.add(contextRecord(batches, file.path(), snapshot.headSha(), "head", "provider-budget-retry"));
+                        contextUse.add(contextRecord(batches, file.path(), snapshot.baseSha(), "base", "provider-budget-retry"));
+                        continue;
+                    }
+                    if ("removed".equals(file.status())) {
+                        contextUse.add(contextRecord(batches, file.path(), snapshot.headSha(), "head", "removed"));
+                        contextUse.add(contextRecord(batches, file.path(), snapshot.baseSha(), "base", "removed-patch-only"));
+                        continue;
+                    }
+                    if ("added".equals(file.status()) && !segmented.containsKey(file.path())) {
+                        contextUse.add(contextRecord(batches, file.path(), snapshot.headSha(), "head", "complete-added-patch"));
+                        contextUse.add(contextRecord(batches, file.path(), snapshot.baseSha(), "base", "added"));
+                        continue;
+                    }
+                    try {
+                        String content = cachedContent(source, snapshot.headSha(), file.path(), contentCache);
+                        var enriched = new LinkedHashMap<>(data.get(i));
+                        enriched.put("headContent", content);
+                        var trial = new ArrayList<>(data);
+                        trial.set(i, enriched);
+                        if (requestFits(snapshot, trial, model)) {
+                            data.set(i, enriched);
+                            contextUse.add(contextRecord(batches, file.path(), snapshot.headSha(), "head", "included"));
+                        } else {
+                            contextUse.add(contextRecord(batches, file.path(), snapshot.headSha(), "head", "budget-omitted"));
+                            warnings.add(
+                                    file.path()
+                                            + ": full-file context omitted to preserve the patch"
+                                            + " budget");
+                        }
+                    } catch (Exception error) {
+                        if (error instanceof InterruptedException) throw error;
+                        contextUse.add(contextRecord(batches, file.path(), snapshot.headSha(), "head", "unavailable"));
+                        warnings.add(
+                                file.path()
+                                        + ": extra context unavailable; review uses the patch only");
+                    }
+                    if (!"added".equals(file.status())) {
+                        try {
+                            var enriched = new LinkedHashMap<>(data.get(i));
+                            enriched.put("baseContent", cachedContent(source, snapshot.baseSha(), file.path(), contentCache));
+                            var trial = new ArrayList<>(data);
+                            trial.set(i, enriched);
+                            if (requestFits(snapshot, trial, model)) {
+                                data.set(i, enriched);
+                                contextUse.add(contextRecord(batches, file.path(), snapshot.baseSha(), "base", "included"));
+                            } else {
+                                contextUse.add(contextRecord(batches, file.path(), snapshot.baseSha(), "base", "budget-omitted"));
+                                warnings.add(file.path() + ": full base-file context omitted to preserve the patch budget");
+                            }
+                        } catch (Exception error) {
+                            if (error instanceof InterruptedException) throw error;
+                            contextUse.add(contextRecord(batches, file.path(), snapshot.baseSha(), "base", "unavailable"));
+                            warnings.add(file.path() + ": base-file context unavailable; before/after comparison uses the patch");
+                        }
+                    } else contextUse.add(contextRecord(batches, file.path(), snapshot.baseSha(), "base", "added"));
+                }
+                if (batch.size() > 4) {
+                    for (int i = 4; i < batch.size(); i++) {
+                        contextUse.add(contextRecord(batches, batch.get(i).path(), snapshot.headSha(), "head", "batch-read-limit"));
+                        contextUse.add(contextRecord(batches, batch.get(i).path(), snapshot.baseSha(), "base", "batch-read-limit"));
+                    }
+                    warnings.add(
+                            "Batch "
+                                    + batches
+                                    + ": extra full-file reads limited to four; all selected patches"
+                                    + " are included");
+                }
             }
-            if (batch.size() > 4)
-                warnings.add(
-                        "Batch "
-                                + batches
-                                + ": extra full-file reads limited to four; all selected patches"
-                                + " are included");
             try {
                 String instructions = instructions();
-                var generated = model.generate(instructions, context(snapshot, data), detailed ? detailedSchema() : SCHEMA);
+                if (phaseSeparated && prepared == null) {
+                    var verification = ((CandidateVerifier) model).prepare(
+                            instructions, context(snapshot, data), detailed ? detailedSchema() : SCHEMA);
+                    preparedBatches.addLast(new PreparedBatch(batchNumber, batch, data, verification));
+                    continue;
+                }
+                var generated = prepared == null
+                        ? model.generate(instructions, context(snapshot, data), detailed ? detailedSchema() : SCHEMA)
+                        : prepared.finish();
                 inferenceMillis += generated.durationMillis();
                 promptTokens += generated.promptTokens();
                 outputTokens += generated.outputTokens();
@@ -304,12 +427,16 @@ runtime semantics; a managed-language exception alone is not memory corruption.
                 }
                 summaries.add(Json.text(output, "summary"));
                 var selected = new HashMap<String, Map<Integer, String>>();
-                for (var file : batch) selected.put(file.path(), addedLines(file.patch()));
+                var removed = new HashMap<String, Map<Integer, String>>();
+                for (var file : batch) {
+                    selected.put(file.path(), addedLines(file.patch()));
+                    removed.put(file.path(), removedLines(file.patch()));
+                }
                 var candidates = Json.list(output.get("findings"));
                 boolean invalid = false;
                 for (Object value : candidates) {
                     try {
-                        var accepted = validateFinding(Json.map(value), selected);
+                        var accepted = validateFinding(Json.map(value), selected, removed, snapshot.baseSha());
                         if (!findings.contains(accepted)) findings.add(accepted);
                     } catch (RuntimeException error) {
                         invalid = true;
@@ -336,6 +463,8 @@ runtime semantics; a managed-language exception alone is not memory corruption.
                                             : segmented.containsKey(file.path())
                                                     ? "All patch segments supplied separately; output validated"
                                                     : "Complete patch supplied; output validated"));
+                for (var file : batch) segmentStatus(segmentRecords, file,
+                        invalid ? "partial" : "analyzed", invalid ? "Batch contained rejected model output" : "Output validated");
             } catch (ReviewModel.RequestTooLarge oversized) {
                 // A dynamic wrapper/provider limit can change after planning. Strip optional context and
                 // bisect the original patch, preserving exact coordinates and worst-segment coverage.
@@ -354,19 +483,29 @@ runtime semantics; a managed-language exception alone is not memory corruption.
                     });
                     if (parts.size() > 1) {
                         segmented.merge(file.path(), parts.size(), Integer::sum);
-                        for (int i = parts.size() - 1; i >= 0; i--) pending.add(0, withPatch(file, parts.get(i)));
+                        segmentStatus(segmentRecords, file, "split", "Provider budget changed");
+                        var replacements = new ArrayList<FileChange>();
+                        for (String part : parts) {
+                            var replacement = withPatch(file, part);
+                            registerSegment(replacement, segmentRecords, segmentCoverage);
+                            replacements.add(replacement);
+                        }
+                        pending.addAll(0, replacements);
                         split = true;
                     }
                 }
                 if (split) warnings.add("Provider budget changed; patch resegmented without truncating evidence");
                 else {
                     errors.add("Request cannot fit even after bounded resegmentation");
-                    for (var file : batch) mergeCoverage(coverage, file.path(), new Coverage(file.path(), "pending", "Request budget cannot fit a source line"));
+                    for (var file : batch) {
+                        mergeCoverage(coverage, file.path(), new Coverage(file.path(), "pending", "Request budget cannot fit a source line"));
+                        segmentStatus(segmentRecords, file, "pending", "Request budget cannot fit a source line");
+                    }
                 }
             } catch (Exception error) {
                 errors.add(
                         "Batch "
-                                + batches
+                                + batchNumber
                                 + ": "
                                 + error.getClass().getSimpleName()
                                 + ": "
@@ -378,6 +517,7 @@ runtime semantics; a managed-language exception alone is not memory corruption.
                                     file.path(),
                                     "pending",
                                     "Model call or JSON validation failed"));
+                for (var file : batch) segmentStatus(segmentRecords, file, "pending", "Model call or JSON validation failed");
             }
         }
         for (var file : pending)
@@ -417,7 +557,7 @@ runtime semantics; a managed-language exception alone is not memory corruption.
         report.put("qualityStatus", "requires-human-review");
         report.put(
                 "validationScope",
-                "schema, pinned added-line location, and matching evidence; reasoning is not"
+                "schema, pinned changed-side location, matching evidence, and snapshot base SHA for deletions; reasoning is not"
                         + " automatically verified");
         report.put("status", !current ? "outdated" : complete ? "complete" : "partial");
         report.put("current", current);
@@ -425,13 +565,18 @@ runtime semantics; a managed-language exception alone is not memory corruption.
         report.put("enumerationComplete", snapshot.enumerationComplete());
         report.put("expectedFiles", snapshot.expectedFiles());
         report.put("enumeratedFiles", snapshot.files().size());
-        report.put("coverage", List.copyOf(coverage.values()));
+        report.put("coverage", snapshot.files().stream().map(file -> coverage.get(file.path())).toList());
         report.put("summaries", summaries);
         report.put("findings", findings);
         report.put("rejectedFindings", rejected);
         report.put("warnings", warnings);
         report.put("errors", errors);
         report.put("patchSegments", segmented);
+        report.put("segmentCoverage", segmentCoverage);
+        report.put("contextPreparation", Map.of("headSha", snapshot.headSha(), "reads", preparation,
+                "scope", "Changed complete Java files only; relationships are heuristic; omitted context is not evidence of absence"));
+        report.put("contextUse", contextUse);
+        report.put("batchRelationships", batchRelationships);
         report.put("fileSummaries", descriptions);
         var fileReviews = new LinkedHashMap<String, Object>();
         for (var file : snapshot.files()) {
@@ -440,6 +585,7 @@ runtime semantics; a managed-language exception alone is not memory corruption.
                     "severity", highestSeverity(fileFindings), "findings", fileFindings,
                     "descriptions", descriptions.getOrDefault(file.path(), List.of())));
         }
+
         report.put("fileReviews", fileReviews);
         report.put("overallSeverity", highestSeverity(findings));
         report.put(
@@ -466,6 +612,42 @@ runtime semantics; a managed-language exception alone is not memory corruption.
                         "conservative one UTF-8 byte per token for change context;"
                                 + " system/schema/output reserved separately"));
         return report;
+    }
+
+    private static Map<String, Object> contextRecord(int batch, String path, String sha, String side, String status) {
+        return Map.of("batch", batch, "path", path, "sha", sha, "side", side, "status", status);
+    }
+
+    private static int relationshipScore(SemanticBatchPlanner planner, List<FileChange> batch, FileChange file) {
+        int score = 0;
+        for (var selected : batch) {
+            score = Math.max(score, switch (planner.relationship(selected.path(), file.path())) {
+                case "heuristic-java-import" -> 3;
+                case "heuristic-test-name" -> 2;
+                case "heuristic-java-package" -> 1;
+                default -> 0;
+            });
+        }
+        return score;
+    }
+
+    private static void registerSegment(FileChange file, java.util.IdentityHashMap<FileChange, Map<String, Object>> records,
+            List<Map<String, Object>> all) {
+        var record = new LinkedHashMap<String, Object>();
+        record.put("id", all.size() + 1);
+        record.put("path", file.path());
+        record.put("addedLines", new ArrayList<>(new java.util.TreeSet<>(addedLines(file.patch()).keySet())));
+        record.put("removedLines", new ArrayList<>(new java.util.TreeSet<>(removedLines(file.patch()).keySet())));
+        record.put("status", "pending");
+        record.put("reason", "Review batch limit reached");
+        records.put(file, record);
+        all.add(record);
+    }
+
+    private static void segmentStatus(java.util.IdentityHashMap<FileChange, Map<String, Object>> records,
+            FileChange file, String status, String reason) {
+        records.get(file).put("status", status);
+        records.get(file).put("reason", reason);
     }
 
     private String instructions() {
@@ -504,7 +686,8 @@ runtime semantics; a managed-language exception alone is not memory corruption.
 
     private static Map<String, Object> entry(FileChange file) {
         return Map.of("path", file.path(), "status", file.status(),
-                "patch", file.patch(), "addedLines", addedLines(file.patch()));
+                "patch", file.patch(), "addedLines", addedLines(file.patch()),
+                "removedLines", removedLines(file.patch()));
     }
 
     private static void mergeCoverage(Map<String, Coverage> coverage, String path, Coverage next) {
@@ -572,11 +755,24 @@ runtime semantics; a managed-language exception alone is not memory corruption.
 
     static Finding validateFinding(
             Map<String, Object> value, Map<String, Map<Integer, String>> selected) {
+        return validateFinding(value, selected, Map.of(), null);
+    }
+
+    static Finding validateFinding(
+            Map<String, Object> value,
+            Map<String, Map<Integer, String>> selected,
+            Map<String, Map<Integer, String>> removed,
+            String expectedBaseSha) {
         Set<String> legacyFields =
                 Set.of("file", "line", "severity", "explanation", "evidence");
         Set<String> claimFields =
                 Set.of("file", "line", "severity", "claim", "explanation", "evidence");
-        if (!value.keySet().equals(legacyFields) && !value.keySet().equals(claimFields))
+        Set<String> sideFields =
+                Set.of("file", "line", "severity", "explanation", "evidence", "evidenceSide");
+        Set<String> claimSideFields =
+                Set.of("file", "line", "severity", "claim", "explanation", "evidence", "evidenceSide");
+        if (!value.keySet().equals(legacyFields) && !value.keySet().equals(claimFields)
+                && !value.keySet().equals(sideFields) && !value.keySet().equals(claimSideFields))
             throw new IllegalArgumentException("Unexpected finding fields");
         String path = Json.text(value, "file");
         Object rawLine = value.get("line");
@@ -585,11 +781,16 @@ runtime semantics; a managed-language exception alone is not memory corruption.
                 || ((Number) rawLine).longValue() > Integer.MAX_VALUE)
             throw new IllegalArgumentException("Expected a positive integer line");
         int line = ((Number) rawLine).intValue();
-        String actual = selected.getOrDefault(path, Map.of()).get(line);
+        String side = value.get("evidenceSide") instanceof String text ? text : "head";
+        if (!Set.of("head", "base").contains(side))
+            throw new IllegalArgumentException("Invalid evidence side");
+        if (side.equals("base") && (expectedBaseSha == null || expectedBaseSha.isBlank()))
+            throw new IllegalArgumentException("Pinned base SHA is unavailable");
+        String actual = (side.equals("base") ? removed : selected).getOrDefault(path, Map.of()).get(line);
         String evidence = Json.text(value, "evidence");
         if (actual == null || actual.isBlank() || !actual.strip().equals(evidence.strip()))
             throw new IllegalArgumentException(
-                    "File/added line/evidence does not match the pinned patch");
+                    "File/side-specific line/evidence does not match the pinned patch");
         String severity = Json.text(value, "severity");
         String explanation = Json.text(value, "explanation");
         if (value.containsKey("claim")) {
@@ -602,7 +803,8 @@ runtime semantics; a managed-language exception alone is not memory corruption.
                 || controlText(explanation)
                 || explanation.length() > 4000)
             throw new IllegalArgumentException("Invalid severity or explanation");
-        return new Finding(path, line, severity, explanation, evidence);
+        return new Finding(path, line, severity, explanation, evidence, side,
+                side.equals("base") ? expectedBaseSha : null);
     }
 
     static Map<Integer, String> addedLines(String patch) {
@@ -610,8 +812,20 @@ runtime semantics; a managed-language exception alone is not memory corruption.
         int next = -1;
         for (String text : patch.split("\n")) {
             var matcher = HUNK.matcher(text);
-            if (matcher.matches()) next = Integer.parseInt(matcher.group(1));
+            if (matcher.matches()) next = Integer.parseInt(matcher.group(3));
             else if (next >= 0 && text.startsWith("+")) lines.put(next++, text.substring(1));
+            else if (next >= 0 && text.startsWith(" ")) next++;
+        }
+        return lines;
+    }
+
+    static Map<Integer, String> removedLines(String patch) {
+        var lines = new LinkedHashMap<Integer, String>();
+        int next = -1;
+        for (String text : patch.split("\n")) {
+            var matcher = HUNK.matcher(text);
+            if (matcher.matches()) next = Integer.parseInt(matcher.group(1));
+            else if (next >= 0 && text.startsWith("-")) lines.put(next++, text.substring(1));
             else if (next >= 0 && text.startsWith(" ")) next++;
         }
         return lines;

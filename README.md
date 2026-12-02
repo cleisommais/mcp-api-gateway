@@ -1,8 +1,10 @@
 # PR Review Agent
 
-The local source includes [Phase 1 deterministic remediation](docs/phase1-remediation.md) for the December 2 audit: candidate lifecycle preservation, model-compatible thinking controls, composed request budgeting and bounded recovery, complete HTTP body deadlines, and conservative search completeness. These source changes have **not been deployed**. The running-image results below describe the prior deployment, not validation of the new source's semantic review quality.
+The local source includes [Phase 1 deterministic remediation](docs/phase1-remediation.md) for the December 2 audit: candidate lifecycle preservation, model-compatible thinking controls, composed request budgeting and bounded recovery, complete HTTP body deadlines, and conservative search completeness. The Phase 2 source adds pinned pre-discovery context, heuristic semantic batching for changed Java/TypeScript/JavaScript files, and base-side evidence for deletion findings. **Neither phase has been deployed.** The running-image results below describe the prior deployment, not validation of the new source's semantic review quality. See the [Phase 2 implementation report](docs/phase2-remediation.md) and [local benchmark guide](docs/evaluation/phase2-benchmark.md).
 
 Java 21 service that reviews GitHub and Bitbucket Cloud pull requests and GitLab merge requests, then publishes a summary comment with file, line and severity. Saved reports include exact code evidence. PostgreSQL holds the queue; Ollama runs inference locally. [Architecture](architecture.md) covers requirements, security, code entrypoints and the database. [open-api.yaml](open-api.yaml) defines the HTTP contract.
+
+The local-only Phase 2 smoke corpus and human-adjudicated scoring workflow are documented in the [Phase 2 benchmark guide](docs/evaluation/phase2-benchmark.md). Its small fixture set is not evidence of general precision or recall and does not change the deployed image.
 
 ## Current validation and rollout
 
@@ -48,33 +50,37 @@ B retained the session-TTL defect in both rounds; A withheld it in both. B's one
 
 ## How the orchestrator works
 
-The application controls the review loop. It pins the PR's base/head commits and destination branch, enumerates the files, and builds one bounded file/segment input at a time. The model can request scoped lookups during verifier investigation but cannot invoke repository tools directly, execute PR code, publish results or approve a merge.
+The application controls the review loop. It pins the PR's base/head commits and destination branch, inventories changed files and patch segments, prepares bounded related-file context from pinned content, and groups related changes into bounded semantic review units. The model can request scoped lookups during verifier investigation but cannot invoke repository tools directly, execute PR code, publish results or approve a merge.
 
 ```mermaid
 flowchart TD
     Request[API or authenticated webhook] --> Queue[(Durable job queue)]
     Queue --> Snapshot[Revalidate pinned snapshot]
-    Snapshot --> Plan[Order files and split large patches]
+    Snapshot --> Context[Prepare bounded pinned changed-file context]
+    Context --> Plan[Group related changes and split oversized patches]
     Plan --> Loop[Review next bounded segment]
     Loop --> Audit[Audit zero-candidate output]
     Audit --> Discovery[Optional contextual discovery pass]
-    Discovery --> Verify[Verify candidates when enabled]
+    Discovery --> Stage[Record primary candidates and coverage]
+    Stage -->|More work| Loop
+    Stage -->|Primary phase complete| Verify[Verify candidates when enabled]
     Verify --> Map[Merge results by file]
-    Map -->|More work| Loop
-    Map -->|Finished or budget exhausted| Summary[Synthesize PR summary]
+    Map --> Summary[Synthesize PR summary]
     Summary --> Publish[Reconcile comments and complete check]
 ```
 
 1. Persist and deduplicate an eligible open, non-draft snapshot. The worker claims it with a renewable lease and starts the GitHub check when enabled.
-2. Prioritize code, then configuration, tests and documentation. New files supply their added patch; modified files supply the before/after diff, supplemented with immutable file contents when they fit.
-3. Split large patches without dropping changed lines. Preserve added-line coordinates and nearby overlap; pack small adjacent hunks into the same bounded input.
-4. Run the primary review. Malformed JSON gets at most one same-role retry. In verified mode, each candidate's evidence and claim are validated separately. Rejected candidates get one structured retry that names only them; valid candidates continue to verification. Candidates still invalid are recorded under `unrecoveredCandidates` and leave their file partial, so the check cannot pass; a batch that loses all its candidates is `invalid-primary-withheld`. Zero-candidate executable changes receive a second correctness pass; explicit documentation, test and lockfile-only batches may skip it. An opt-in contextual discovery pass can then investigate the change and add candidates, even when the first pass already found some. Every call, retry and verification shares the call/deadline budget.
-5. In verified mode, give the verifier the pinned change and each candidate's file, line, exact evidence and concise defect claim, excluding the primary explanation and proposed severity. With the default `agreement` gate, the models must agree on the claim classification. Multiple-occurrence claims require two distinct matching full lines in the pinned head, including the candidate line; a runtime claim also requires pinned code evidence and a causal explanation. These checks do not prove scope, causality or correctness. Refutations with validated counter-evidence and unproven judgments are both withheld and reported separately. Neither makes a file partial by itself; technical verification failures do.
+2. Prioritize code, then configuration, tests and documentation. Build relationship hints from the changed-file inventory and pinned context; new files supply their added patch and modified files supply the before/after diff.
+3. Group related changed files into bounded semantic units. Relationships currently include heuristic Java imports/packages/test names and TypeScript/JavaScript relative imports/test names; they are not confirmed dependency graphs. Split large units without dropping changed lines, preserving coordinates and nearby overlap.
+4. Run primary review, zero-candidate audits, candidate repairs and optional contextual discovery for each planned unit. Malformed JSON gets at most one same-role retry. In verified mode, each candidate's evidence and claim are validated separately. Rejected candidates get one structured retry that names only them; candidates still invalid are recorded under `unrecoveredCandidates` and leave their file partial, so the check cannot pass; a batch that loses all its candidates is `invalid-primary-withheld`. Explicit documentation, test and lockfile-only batches may skip the clean audit. All calls and retries share the call/deadline budget.
+5. In verified mode, `REVIEW_EXECUTION_MODE=phase-separated` (the default) completes primary work across all units before verification starts; `per-batch` retains the legacy interleaving. The verifier receives the pinned change and each candidate's file, line, exact evidence and concise defect claim, excluding the primary explanation and proposed severity. With the default `agreement` gate, the models must agree on the claim classification. Multiple-occurrence claims require two distinct matching full lines in the pinned head, including the candidate line; a runtime claim also requires pinned code evidence and a causal explanation. These checks do not prove scope, causality or correctness. Refutations with validated counter-evidence and unproven judgments are both withheld and reported separately. Neither makes a file partial by itself; technical verification failures do. Every verification call also shares the review budgets.
 6. Merge accepted findings, behavioral descriptions and coverage into `fileReviews`. Each file and the PR receive the highest accepted severity; incomplete coverage is tracked separately.
 7. Synthesize the behavioral overview and change bullets. Invalid overview JSON/content gets one retry. Failed synthesis remains explicit; internal model control text is not published as prose.
 8. Save the report, reconcile the owned summary and inline comments, finish the check, then record the terminal job state. A changed snapshot cannot receive a passing current review.
 
 In verified mode, `promptVersion` appends `+claim-classification-v1` to the underlying review profile version; `verification.primaryClassificationVersion`, `verification.promptVersion` (`candidate-verifier-v1`) and `verification.contractVersion` (`candidate-verification-v2`) separately identify the classification prompt, verifier prompt and evidence contract. Single-mode prompt versions are unchanged.
+
+Deleted-line findings carry an explicit base-side SHA, original line and exact evidence instead of a fabricated head coordinate. GitHub can publish them on the LEFT side of the diff; where inline deletion comments are unavailable, the saved report and summary retain the validated finding.
 
 Verified mode may correct a primary candidate's incorrect positive line coordinate only when the unchanged quotation matches one complete added line in the supplied segment of the same file. On GitHub, leading/trailing whitespace differences are allowed, but the exact selected line must occur at that coordinate in the pinned head and there must be exactly one matching line in the entire head after the same whitespace comparison. Other platforms retain literal matching. A quotation that is a fragment of the originally cited head line is not repaired. The original quotation and coordinates are retained in the report, and the corrected candidate still requires verification. A repair rejected for mismatch or ambiguity uses the structured retry above; failure to retrieve required pinned evidence is a technical failure. For large GitHub files, an integrity-checked blob scan can prove uniqueness without returning the file; it does not prove a defect or turn excerpts into complete file context.
 
@@ -353,6 +359,7 @@ The local detailed-review validation uses this explicit profile with two locally
 
 ```dotenv
 REVIEW_MODE=verified
+REVIEW_EXECUTION_MODE=phase-separated
 OLLAMA_MODEL=gpt-oss:20b
 OLLAMA_THINK=low
 VERIFIER_PROVIDER=ollama
@@ -370,7 +377,7 @@ EXTERNAL_INFERENCE_ENABLED=false
 
 The verifier reuses the primary model in a separate call with its own prompt and context. This avoids model swaps and was more accurate and about 5.5 times faster than `qwen3:14b` in the offline comparison, but errors can be correlated. A different verifier model can reduce correlated errors but adds load/swap latency when only one model is resident. Keep the GitHub App/installation permissions and required branch checks configured before enabling Checks. Pin a built image using `APP_IMAGE_TAG` and recreate the three Java services after settings change.
 
-Set `OLLAMA_MODEL`, `OLLAMA_THINK`, `OLLAMA_CONTEXT_LENGTH` and `REVIEW_OUTPUT_TOKENS` in `.env`. `REVIEW_PROMPT_PROFILE=original` is the retained default; `calibrated` explicitly adds severity definitions for experiments. The worker and regression tool both receive that setting. `REVIEW_MODE=verified` enables a second pass over existing candidates using `VERIFIER_MODEL` (default `qwen3:14b`; download with `docker compose exec ollama ollama pull qwen3:14b`). When a reasoning-enabled Ollama verifier exhausts its output limit, it gets one attempt with reasoning disabled under the same budgets.
+Set `OLLAMA_MODEL`, `OLLAMA_THINK`, `OLLAMA_CONTEXT_LENGTH` and `REVIEW_OUTPUT_TOKENS` in `.env`. `REVIEW_PROMPT_PROFILE=original` is the retained default; `calibrated` explicitly adds severity definitions for experiments. The worker and regression tool both receive that setting. `REVIEW_MODE=verified` enables a second pass over existing candidates using `VERIFIER_MODEL` (default `qwen3:14b`; download with `docker compose exec ollama ollama pull qwen3:14b`). `REVIEW_EXECUTION_MODE=phase-separated` (the verified-mode default) completes primary discovery, clean audits and candidate repairs across all planned units before verifier calls; `per-batch` retains legacy ordering. When a reasoning-enabled Ollama verifier exhausts its output limit, it gets one attempt with reasoning disabled under the same budgets.
 
 The verifier receives the complete pinned head file when it fits. Otherwise, it gets numbered neighborhoods around candidate lines before optional symbol excerpts, with declarations taking priority over references. Changed relative imports and matching operations from changed OpenAPI JSON contracts can supply additional context. For GitHub contracts above the 128,000-byte file-read limit, matching operations and local component references come from integrity-checked excerpts, not a complete document. Partial excerpts cannot establish absence; missing related context is flagged. Missing required candidate context remains a technical failure. See the [verification architecture](architecture.md#audit-verification-and-summary) for coordinate rules and limits. Repository reads use MCP; inference calls the provider directly.
 

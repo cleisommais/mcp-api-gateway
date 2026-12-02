@@ -1,0 +1,16 @@
+[
+  {
+    "filename": "src/demo/PriceCatalog.java",
+    "status": "added",
+    "additions": 4,
+    "deletions": 0,
+    "patch": "@@ -0,0 +1,5 @@\n+package demo;\n+public class PriceCatalog {\n+    public long unitPriceCents() { return 1250; }\n+}"
+  },
+  {
+    "filename": "src/demo/CheckoutController.java",
+    "status": "added",
+    "additions": 5,
+    "deletions": 0,
+    "patch": "@@ -0,0 +1,6 @@\n+package demo;\n+public class CheckoutController {\n+    private final PriceCatalog catalog = new PriceCatalog();\n+    public long totalForOneItem() { return catalog.unitPriceCents() * 100; }\n+}"
+  }
+]

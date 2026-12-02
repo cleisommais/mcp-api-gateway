@@ -99,6 +99,48 @@ public class ReviewEngineTest {
                 ReviewEngine.addedLines(
                         "@@ -2,3 +2,3 @@\n x\n-y\n+z\n q\n@@ -30,0 +31,2 @@\n+a\n+b");
         assertEquals(Map.of(3, "z", 31, "a", 32, "b"), lines);
+        assertEquals(Map.of(3, "y"), ReviewEngine.removedLines(
+                "@@ -2,3 +2,3 @@\n x\n-y\n+z\n q\n@@ -30,0 +31,2 @@\n+a\n+b"));
+    }
+
+    @Test
+    void acceptsDeletedEvidenceOnlyAtItsPinnedBaseLineAndReportsTheBaseSha() throws Exception {
+        String baseSha = "a".repeat(40);
+        var candidate = new java.util.LinkedHashMap<>(candidate("Gone.java", 4, "old();"));
+        candidate.put("evidenceSide", "base");
+        var removed = Map.of("Gone.java", ReviewEngine.removedLines("@@ -4 +0,0 @@\n-old();"));
+        var accepted = ReviewEngine.validateFinding(candidate, Map.of(), removed, baseSha);
+        assertEquals(4, accepted.line());
+        assertEquals("base", accepted.evidenceSide());
+        assertEquals(baseSha, accepted.baseSha());
+
+        var wrongLine = new java.util.LinkedHashMap<>(candidate);
+        wrongLine.put("line", 1);
+        assertThrows(IllegalArgumentException.class,
+                () -> ReviewEngine.validateFinding(wrongLine, Map.of(), removed, baseSha));
+        var untrustedSha = new java.util.LinkedHashMap<>(candidate);
+        untrustedSha.put("baseSha", "f".repeat(40));
+        assertThrows(IllegalArgumentException.class,
+                () -> ReviewEngine.validateFinding(untrustedSha, Map.of(), removed, baseSha));
+        assertThrows(IllegalArgumentException.class,
+                () -> ReviewEngine.validateFinding(candidate, Map.of(), removed, null));
+    }
+
+    @Test
+    void primaryReviewCanAnchorADeletedFileWithoutInventingAHeadLine() throws Exception {
+        var removed = new FileChange("Gone.java", "removed", "@@ -4 +0,0 @@\n-old();", true, 0, 1, "code");
+        var report = new ReviewEngine(8192, 1).review(new FakeSource(List.of(removed), true),
+                model((system, input) -> {
+                    var file = Json.map(Json.list(Json.object(input).get("files")).getFirst());
+                    assertEquals(Map.of("4", "old();"), Json.map(file.get("removedLines")));
+                    var finding = new java.util.LinkedHashMap<>(candidate("Gone.java", 4, "old();"));
+                    finding.put("evidenceSide", "base");
+                    return Json.write(Map.of("summary", "Removed behavior", "findings", List.of(finding)));
+                }));
+        var finding = Json.map(Json.list(Json.object(Json.write(report)).get("findings")).getFirst());
+        assertEquals("base", finding.get("evidenceSide"));
+        assertEquals("a".repeat(40), finding.get("baseSha"));
+        assertEquals(4, finding.get("line"));
     }
 
     @Test
@@ -285,6 +327,57 @@ public class ReviewEngineTest {
     }
 
     @Test
+    void preparesPinnedChangedFilesBeforeReviewAndGroupsImportsDeterministically() throws Exception {
+        var files = List.of(file("src/Z.java", PATCH, true), file("src/B.java", PATCH, true),
+                file("src/A.java", PATCH, true));
+        var batches = new ArrayList<List<String>>();
+        for (var order : List.of(files, files.reversed())) {
+            var readPaths = new java.util.HashSet<String>();
+            var source = new FakeSource(order, true) {
+                @Override public String fileAtCommit(String sha, String path) {
+                    assertTrue(order.stream().anyMatch(file -> file.path().equals(path)));
+                    assertTrue(List.of("a".repeat(40), "b".repeat(40)).contains(sha));
+                    if (sha.startsWith("b")) readPaths.add(path);
+                    return switch (path) {
+                        case "src/A.java" -> "package example;\nimport other.Z;\nclass A {}";
+                        case "src/Z.java" -> "package other;\nclass Z {}";
+                        default -> "package unrelated;\nclass B {}";
+                    };
+                }
+            };
+            var calls = new ArrayList<List<String>>();
+            var report = new ReviewEngine(8192, 10, "original", 1536, 2).review(source, model((s, input) -> {
+                assertEquals(3, readPaths.size(), "preparation precedes the first model call");
+                calls.add(Json.list(Json.object(input).get("files")).stream()
+                        .map(Json::map).map(entry -> (String) entry.get("path")).toList());
+                return "{\"summary\":\"OK\",\"findings\":[]}";
+            }));
+            assertEquals("complete", report.get("status"));
+            assertTrue(report.get("batchRelationships").toString().contains("heuristic-java-import"));
+            assertEquals(3, Json.list(Json.map(report.get("contextPreparation")).get("reads")).size());
+            assertTrue(report.get("contextUse").toString().contains("a".repeat(40)));
+            assertEquals(List.of("src/A.java", "src/Z.java"), calls.getFirst());
+            batches.addAll(calls);
+        }
+        assertEquals(batches.subList(0, 2), batches.subList(2, 4));
+    }
+
+    @Test
+    void unavailablePreparationFallsBackToPatchAndRecordsOmissions() throws Exception {
+        var source = new FakeSource(List.of(file("A.java", PATCH, true)), true) {
+            @Override public String fileAtCommit(String sha, String path) throws Exception {
+                throw new java.io.IOException("unavailable");
+            }
+        };
+        var report = new ReviewEngine(8192, 1).review(source, model((s, input) ->
+                "{\"summary\":\"OK\",\"findings\":[]}"));
+        assertEquals("complete", report.get("status"));
+        assertTrue(report.get("contextPreparation").toString().contains("unavailable"));
+        assertTrue(report.get("contextUse").toString().contains("unavailable"));
+        assertEquals("analyzed", Json.map(Json.list(report.get("segmentCoverage")).getFirst()).get("status"));
+    }
+
+    @Test
     void segmentsLargeNewFilesWithoutLosingLineCoordinates() throws Exception {
         String patch = "@@ -0,0 +1,300 @@\n"
                 + java.util.stream.IntStream.rangeClosed(1, 300)
@@ -307,6 +400,12 @@ public class ReviewEngineTest {
         assertTrue(((Number) Json.map(report.get("patchSegments")).get("Large.java")).intValue() > 1);
         assertEquals(1, ((List<?>) report.get("coverage")).size());
         assertTrue(report.get("warnings").toString().contains("interactions across segments"));
+        var segments = Json.list(report.get("segmentCoverage"));
+        assertTrue(segments.size() > 1);
+        assertTrue(segments.stream().map(Json::map).allMatch(segment -> "analyzed".equals(segment.get("status"))));
+        assertEquals(seen.keySet(), segments.stream().map(Json::map)
+                .flatMap(segment -> Json.list(segment.get("addedLines")).stream())
+                .map(number -> ((Number) number).intValue()).collect(java.util.stream.Collectors.toSet()));
     }
 
     @Test
@@ -323,6 +422,8 @@ public class ReviewEngineTest {
                     }));
             assertEquals("partial", report.get("status"));
             assertEquals("pending", ((Coverage) ((List<?>) report.get("coverage")).getFirst()).status());
+            assertTrue(Json.list(report.get("segmentCoverage")).stream().map(Json::map)
+                    .anyMatch(segment -> "pending".equals(segment.get("status"))));
             if (failFirst) assertTrue(calls.get() > 1);
         }
     }
@@ -411,7 +512,7 @@ public class ReviewEngineTest {
         }
 
         @Override
-        public String fileAtCommit(String sha, String path) {
+        public String fileAtCommit(String sha, String path) throws Exception {
             assertTrue(java.util.Set.of("a".repeat(40), "b".repeat(40)).contains(sha));
             reads++;
             return sha.startsWith("a") ? "old();" : "broken();";

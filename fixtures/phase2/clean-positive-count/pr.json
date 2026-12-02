@@ -1,0 +1,7 @@
+{
+  "number": 3,
+  "title": "Add positive-count helper",
+  "body": "Offline fixture. No remote repository is contacted.",
+  "base": {"sha": "eeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeee", "ref": "base", "repo": {"full_name": "offline/phase2-fixtures"}},
+  "head": {"sha": "ffffffffffffffffffffffffffffffffffffffff", "ref": "head", "repo": {"full_name": "offline/phase2-fixtures"}}
+}

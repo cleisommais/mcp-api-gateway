@@ -2,7 +2,19 @@
 
 ## Phase 1 source changes
 
-The [Phase 1 remediation report](docs/phase1-remediation.md) describes the December 2 deterministic fixes. The application still controls the same pinned, bounded review sequence. New wrappers expose their composed request budgets to the planner; preflight refusals can trigger bounded patch resegmentation. HTTP deadlines now include complete bounded response bodies and cancellation. Every parsed primary candidate has a stable application identity and an explicit final disposition, including omitted repairs. Pinned tree search adds scope/exclusion diagnostics and uses the existing `complete` field conservatively for repository-wide coverage. Tool names, inputs, pinning checks, webhook admission, queue persistence and publication fencing are preserved. These changes do not introduce context retrieval before discovery or an independent discovery pipeline, and have not been deployed.
+The [Phase 1 remediation report](docs/phase1-remediation.md) describes the December 2 deterministic fixes. The application still controls the same pinned, bounded review sequence. New wrappers expose their composed request budgets to the planner; preflight refusals can trigger bounded patch resegmentation. HTTP deadlines now include complete bounded response bodies and cancellation. Every parsed primary candidate has a stable application identity and an explicit final disposition, including omitted repairs. Pinned tree search adds scope/exclusion diagnostics and uses the existing `complete` field conservatively for repository-wide coverage. Tool names, inputs, pinning checks, webhook admission, queue persistence and publication fencing are preserved.
+
+The Phase 2 source adds bounded context preparation before primary discovery, deterministic inventory of related changed files, heuristic semantic batching, phase-separated verified-mode scheduling, provenance/coverage outcomes, and explicit base-side evidence anchors for deletion findings. Relationship detection currently covers changed Java imports/package/test-name patterns and TypeScript/JavaScript relative imports/test-name patterns; these are hints, not confirmed dependency edges. GitHub can publish validated deleted-line comments on the base side; other current platform publishers retain the finding and anchor in the report/summary. These changes are **not deployed** and do not establish improved semantic precision or recall. The [Phase 2 implementation report](docs/phase2-remediation.md) and [offline benchmark guide](docs/evaluation/phase2-benchmark.md) document the implementation, tests, limits and local-only evaluation procedure.
+
+### Context preparation and semantic batching
+
+The source first inventories eligible changed files and patch segments at the immutable base/head snapshot, then prepares bounded pinned context before primary discovery. Changed Java files can be related by imports, package and test-name patterns; changed TypeScript/JavaScript files can be related by relative imports and test-name patterns. These relationships are recorded as heuristics, not treated as verified call graphs. Grouping remains bounded by the configured files-per-batch and composed model request budget. Existing adaptive patch segmentation remains responsible for oversized units; it preserves changed lines and original coordinates, and each eligible segment retains its own coverage outcome.
+
+The Phase 2 preparation is scoped to the changed-file inventory and pinned base/head reads; it does not crawl or index the whole repository. Existing bounded tree-search behavior remains separate from this pre-discovery step. It does not yet resolve OpenAPI operations, YAML/JSON configuration dependencies, SQL/entity relations, Angular injection, or general caller/callee graphs. Framework-specific parse trees are not introduced. The report distinguishes available context and relationship hints from uncollected or unsupported relationships so heuristic associations cannot be presented as confirmed dependencies.
+
+### Deleted-line evidence
+
+A finding about a removed line uses an explicit base-side anchor: validated base SHA, original base line and exact removed text, plus `evidenceSide=base`. It is not rewritten into a fabricated head line. GitHub publication can address deleted diff lines on the LEFT side ([GitHub review-comment API](https://docs.github.com/en/rest/pulls/comments?apiVersion=2026-03-10)). The current GitLab and Bitbucket publication paths do not provide deletion-side inline comments, so validated findings remain available in the saved report and summary instead of being dropped. Existing candidate identities and lifecycle accounting apply to these findings too.
 
 A component-oriented, layered Java backend. Controllers translate HTTP to DTOs, services run workflows, repositories own SQL, and platform clients own external API calls. There is no view layer. The neutral `com.prreview` namespace describes the application rather than an author or implementation milestone. One image runs three separate Java processes.
 
@@ -89,6 +101,7 @@ This section describes the source rather than the running image. See [current va
 | `ReviewWorker.once` | Claim, heartbeat, pinned revalidation, session lifecycle and publication |
 | `ReviewService.limited` | Shared call/deadline enforcement, provider attempts, usage and progress |
 | `ReviewEngine.review`, `PatchSegments.split` | File ordering, bounded diff inputs, exact line maps and result aggregation |
+| `SemanticBatchPlanner` | Bounded heuristic relationships among changed Java/TypeScript/JavaScript files; not a whole-repository dependency index |
 | `CleanReviewAuditor.generate` | Second pass for zero-candidate batches and bounded output-limit adaptation |
 | `DiscoveryReviewer.generate` | Opt-in pinned-context discovery, even with existing candidates, before candidate validation/verification |
 | `CandidateVerifier.generate/annotate` | Check candidates, record terminal outcomes separately from technical failures, and mark affected coverage partial on failure |
@@ -116,7 +129,8 @@ sequenceDiagram
         Worker->>GitHub: Start or reuse MCP PR review
     end
     Worker->>MCP: Revalidate base, head and destination
-    loop Every bounded file or patch segment
+    Worker->>MCP: Prepare bounded related-file context from pinned changes
+    loop Every bounded primary review unit or patch segment
         Worker->>MCP: Optional pinned file context
         Worker->>Model: Primary review with exact addedLines
         opt Primary returns zero candidates
@@ -127,7 +141,7 @@ sequenceDiagram
             Worker->>MCP: Bounded pinned-tree lookups
             Worker->>Model: Discover additional defects from enriched context
         end
-        opt Verified mode and valid candidates
+        opt REVIEW_EXECUTION_MODE=per-batch and verified
             Worker->>MCP: Pinned head and matching contract operation context
             opt GitHub investigation enabled
                 Worker->>Model: Request focused lookups for the existing candidates
@@ -137,6 +151,16 @@ sequenceDiagram
         end
         Worker->>DB: Save role, files and call counters
         Note over Worker: Validate output and merge file results
+    end
+    opt REVIEW_EXECUTION_MODE=phase-separated and verified (default)
+        loop Candidates collected across completed primary units
+            Worker->>MCP: Pinned head and matching contract operation context
+            opt GitHub investigation enabled
+                Worker->>Model: Request focused lookups for the existing candidates
+                Worker->>MCP: Run bounded lookups against pinned head
+            end
+            Worker->>Model: Verify existing candidates
+        end
     end
     Worker->>Model: Bounded overview synthesis
     Worker->>DB: Save final report
@@ -155,9 +179,10 @@ The engine enumerates the snapshot once, then orders executable code before conf
 
 ```mermaid
 flowchart TD
-    Snapshot[Pin and enumerate the snapshot] --> Plan[Order files and plan bounded segments]
-    Plan --> Next{Next segment within budgets?}
-    Next -->|Yes| Context[Build patch and exact addedLines map]
+    Snapshot[Pin and enumerate the snapshot] --> ContextPrep[Prepare bounded pinned changed-file context]
+    ContextPrep --> Plan[Group related changes and plan bounded segments]
+    Plan --> Next{Next primary unit within budgets?}
+    Next -->|Yes| Context[Build bounded semantic-unit patch and exact addedLines map]
     Context --> Primary[Primary model call]
     Primary --> Valid{Valid response after bounded JSON retry?}
     Valid -->|No| Partial[Record error and incomplete coverage]
@@ -166,19 +191,22 @@ flowchart TD
     Empty -->|No| Discovery[Optional contextual discovery]
     Audit --> Discovery
     Discovery --> Evidence[Check path, added line and exact evidence]
-    Evidence --> Verify{Verified mode and valid candidates?}
+    Evidence --> Stage[Save candidates and primary coverage]
+    Stage --> Next
+    Next -->|No| Pending[Mark unprocessed work pending]
+    Pending --> Verify{Verified mode and candidates to verify?}
     Verify -->|Yes| Head[Read pinned head and matching contract operations]
     Head --> Investigate[Optional bounded GitHub investigation]
     Investigate --> Judge[Verify candidates without adding findings]
     Judge --> Merge[Merge findings, descriptions and coverage by path]
     Verify -->|No| Merge
     Partial --> Next
-    Merge --> Next
-    Next -->|No| Pending[Mark unprocessed work pending]
-    Pending --> Overview[Synthesize PR overview with one bounded retry]
+    Merge --> Overview[Synthesize PR overview with one bounded retry]
     Overview --> Aggregate[Compute file and PR maximum severity]
     Aggregate --> Persist[Persist report and publish actual result]
 ```
+
+Before inference, the worker prepares a bounded context from the pinned changed-file inventory and plans semantic review units. The current relationship hints use Java package/import and test-name patterns plus TypeScript/JavaScript relative imports and test-name patterns; they are heuristic grouping signals, not a confirmed dependency graph. Each unit and any split segments remain subject to the existing request, file-count and review budgets. In verified mode, `REVIEW_EXECUTION_MODE=phase-separated` (the default) finishes primary discovery, audits and candidate repairs across planned units before verifying collected candidates; `per-batch` retains legacy ordering and verifies candidates immediately after each unit.
 
 Every segment has to complete successfully for its file to be analyzed. A successful later segment cannot overwrite an earlier partial result. The saved report contains:
 

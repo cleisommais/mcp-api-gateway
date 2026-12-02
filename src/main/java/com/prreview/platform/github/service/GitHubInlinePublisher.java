@@ -55,7 +55,9 @@ public final class GitHubInlinePublisher {
             String marker = marker(job, finding);
             String body = marker + "\n**" + GitHubReviewPublisher.escape(Json.text(finding, "severity"))
                     + " severity**\n\n" + GitHubReviewPublisher.escape(Json.text(finding, "explanation"))
-                    + "\n\nEvidence at the pinned revision:\n> "
+                    + ("\n\n" + ("base".equals(finding.get("evidenceSide"))
+                            ? "Evidence on the pinned base side:\n> "
+                            : "Evidence at the pinned revision:\n> "))
                     + GitHubReviewPublisher.escape(Json.text(finding, "evidence"));
             var prior = existing.get(marker);
             if (prior != null) {
@@ -65,7 +67,7 @@ public final class GitHubInlinePublisher {
                             + "/pulls/comments/" + prior.get("id"), Map.of("body", body));
                 }
             } else missing.add(Map.of("path", finding.get("file"), "line", finding.get("line"),
-                    "side", "RIGHT", "body", body));
+                    "side", "base".equals(finding.get("evidenceSide")) ? "LEFT" : "RIGHT", "body", body));
         }
         // A lost response is reconciled by the owned finding markers on the next invocation.
         for (int offset = 0; offset < missing.size(); offset += 50) {
@@ -79,7 +81,9 @@ public final class GitHubInlinePublisher {
     }
 
     public static String marker(ReviewJob job, Map<String, Object> finding) throws Exception {
-        String identity = Json.write(List.of(finding.get("file"), finding.get("line"), finding.get("evidence")));
+        String identity = Json.write("base".equals(finding.get("evidenceSide"))
+                ? List.of(finding.get("file"), "base", finding.get("line"), finding.get("evidence"))
+                : List.of(finding.get("file"), finding.get("line"), finding.get("evidence")));
         String digest = HexFormat.of().formatHex(MessageDigest.getInstance("SHA-256")
                 .digest(identity.getBytes(StandardCharsets.UTF_8)));
         return "<!-- mcp-review-finding:" + job.repositoryId() + ":" + job.number() + ":" + job.headSha() + ":" + digest + " -->";
