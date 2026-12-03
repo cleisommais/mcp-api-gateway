@@ -199,7 +199,8 @@ public final class OllamaModelClient implements ReviewModel {
                                 schemaInPrompt ? system + "\nRequired output JSON schema:\n" + Json.write(orderedSchema) : system),
                         Map.of("role", "user", "content", input)),
                 "format", orderedSchema,
-                "options", Map.of("temperature", 0, "num_ctx", context, "num_predict", outputTokens));
+                "options", Map.of("temperature", 0, "num_ctx", context, "num_predict", outputTokens,
+                        "truncate", false));
     }
 
     public OllamaModelClient withOutputTokens(int tokens) {

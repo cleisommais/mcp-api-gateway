@@ -334,7 +334,7 @@ public class ReviewServiceTest {
                 assertEquals(false, thinking.get(1));
                 var roles = Json.list(Json.map(Json.object(Json.write(report)).get("inference")).get("attempts"))
                         .stream().map(attempt -> Json.map(attempt).get("role")).toList();
-                assertTrue(roles.contains("verifier-no-think-retry"), roles.toString());
+                assertTrue(roles.contains("verifier-gpt-oss-low-larger-output-fallback"), roles.toString());
             }
         } finally {
             server.stop(0);
@@ -429,7 +429,7 @@ public class ReviewServiceTest {
                             Json.map(report.get("verification")).get("status"));
                     assertEquals("review-detailed-v2+claim-classification-v1", report.get("promptVersion"));
                     assertEquals("candidate-verifier-v1", Json.map(report.get("verification")).get("promptVersion"));
-                    assertEquals("candidate-verification-v2", Json.map(report.get("verification")).get("contractVersion"));
+                    assertEquals("candidate-verification-v3", Json.map(report.get("verification")).get("contractVersion"));
                 }
                 assertEquals(false, Json.map(report.get("inference")).get("automaticFallback"));
                 if (truncated) {

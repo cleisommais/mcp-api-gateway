@@ -509,6 +509,30 @@ public class ReviewEngineTest {
     }
 
     @Test
+    void outsideBatchChangedFileIsPinnedSupplementalContextForOneFileBatches() throws Exception {
+        var patch = "@@ -1 +1 @@\n-old();\n+import { Session } from './B';";
+        var files = List.of(file("src/A.ts", patch, true), file("src/B.ts",
+                "@@ -1 +1 @@\n-oldSession();\n+sessionId !== expectedSession;", true));
+        var source = new FakeSource(files, true) {
+            @Override
+            public String fileAtCommit(String sha, String path) {
+                return switch (path) {
+                    case "src/A.ts" -> "import { Session } from './B';\nSession.start();";
+                    case "src/B.ts" -> "export class Session { static start() {} }\n";
+                    default -> throw new AssertionError(path);
+                };
+            }
+        };
+        var report = new ReviewEngine(16384, 100, "original", 4096, 1).review(source,
+                model((system, input) -> {
+                    assertTrue(input.contains("\"path\":\"src/B.ts\""));
+                    return "{\"summary\":\"OK\",\"findings\":[]}";
+                }));
+        assertEquals("complete", report.get("status"));
+        assertTrue(report.get("contextUse").toString().contains("included-supplemental"));
+    }
+
+    @Test
     void unavailablePreparationFallsBackToPatchAndRecordsOmissions() throws Exception {
         var source = new FakeSource(List.of(file("A.java", PATCH, true)), true) {
             @Override public String fileAtCommit(String sha, String path) throws Exception {

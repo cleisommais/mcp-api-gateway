@@ -684,9 +684,60 @@ runtime semantics; a managed-language exception alone is not memory corruption.
                 for (String candidate : candidates) {
                     if (seen.contains(candidate)) {
                         if (snapshot.files().stream().anyMatch(file -> file.path().equals(candidate))
-                                && batch.stream().noneMatch(file -> file.path().equals(candidate)))
-                            contextUse.add(contextRecord(batchNumber, candidate, snapshot.headSha(),
-                                    "dependency", "changed-file-outside-batch"));
+                                && batch.stream().noneMatch(file -> file.path().equals(candidate))) {
+                            if (reads >= 40 || retained >= 12 || retainedBytes >= 256 * 1024) {
+                                contextUse.add(contextRecord(batchNumber, candidate, snapshot.headSha(),
+                                        "dependency", "read-limit"));
+                                break;
+                            }
+                            reads++;
+                            String outsideContent;
+                            try {
+                                outsideContent = cachedContent(source, snapshot.headSha(), candidate, cache);
+                            } catch (InterruptedException interrupted) {
+                                throw interrupted;
+                            } catch (Exception unavailable) {
+                                contextUse.add(contextRecord(batchNumber, candidate, snapshot.headSha(),
+                                        "dependency", "unavailable"));
+                                found = true;
+                                break;
+                            }
+                            int outsideSize = bytes(outsideContent);
+                            if (outsideSize > 128 * 1024 || retainedBytes + outsideSize > 256 * 1024) {
+                                contextUse.add(contextRecord(batchNumber, candidate, snapshot.headSha(),
+                                        "dependency", "retention-limit"));
+                                found = true;
+                                break;
+                            }
+                            var owner = new LinkedHashMap<>(data.get(current.owner()));
+                            var dependencies = new ArrayList<Object>(owner.containsKey("dependencies")
+                                    ? Json.list(owner.get("dependencies")) : List.of());
+                            if (dependencies.stream().noneMatch(value -> candidate.equals(Json.map(value).get("path")))) {
+                                dependencies.add(Map.of("path", candidate, "sha", snapshot.headSha(),
+                                        "content", outsideContent, "relationship", "changed-file-outside-batch",
+                                        "ownership", "supplemental"));
+                                owner.put("dependencies", dependencies);
+                                var trial = new ArrayList<>(data);
+                                trial.set(current.owner(), owner);
+                                if (requestFits(snapshot, trial, model)) {
+                                    data.set(current.owner(), owner);
+                                    retained++;
+                                    retainedBytes += outsideSize;
+                                    contextUse.add(contextRecord(batchNumber, candidate, snapshot.headSha(),
+                                            "dependency", "included-supplemental"));
+                                    queue.addLast(new DependencySource(current.owner(), candidate, outsideContent,
+                                            current.depth() + 1));
+                                } else {
+                                    contextUse.add(contextRecord(batchNumber, candidate, snapshot.headSha(),
+                                            "dependency", "budget-omitted"));
+                                }
+                            } else {
+                                contextUse.add(contextRecord(batchNumber, candidate, snapshot.headSha(),
+                                        "dependency", "already-included"));
+                            }
+                            found = true;
+                            break;
+                        }
                         found = true;
                         break;
                     }

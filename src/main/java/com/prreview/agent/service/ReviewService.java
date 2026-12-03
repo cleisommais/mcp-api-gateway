@@ -250,10 +250,11 @@ public final class ReviewService implements AutoCloseable {
                     value("VERIFIER_MODEL", "qwen3:14b"), runtimeContext(), Duration.ofSeconds(seconds),
                     OllamaModelClient.parseThinking("false"), Math.max(roleOutput, integer("RECOVERY_OUTPUT_TOKENS", Math.min(maxOutput, roleOutput * 2), 128, maxOutput)));
             plain.schemaInPrompt(booleanValue("OLLAMA_SCHEMA_IN_PROMPT", false)).deadline(deadline);
-            providers.add(Map.of("role", "verifier-no-think-retry", "provider", provider, "metadata", plain.metadata()));
+            providers.add(Map.of("role", "verifier-gpt-oss-low-larger-output-fallback",
+                    "provider", provider, "metadata", plain.metadata()));
             var reasoning = new JsonRetryModel(bounded, role, jsonRetries);
-            var fallback = new JsonRetryModel(limited(plain, "verifier-no-think-retry", provider),
-                    "verifier-no-think-retry", jsonRetries);
+            var fallback = new JsonRetryModel(limited(plain, "verifier-gpt-oss-low-larger-output-fallback", provider),
+                    "verifier-gpt-oss-low-larger-output-fallback", jsonRetries);
             return new ReviewModel.Delegating() {
                 @Override
                 public ReviewModel delegate() {

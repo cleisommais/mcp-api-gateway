@@ -565,7 +565,10 @@ public class CandidateVerifierTest {
                 "index", 0, "verdict", "disputed", "reason", "The guard on line 2 prevents the failure",
                 "claimType", "other", "claimNature", "other", "occurrences", List.of(),
                 "runtimeEvidence", List.of(), "counterEvidence", counterEvidence,
-                "causalExplanation", Map.of("trigger", "", "executionPath", "", "effect", "")))));
+                "causalExplanation", Map.of(
+                        "trigger", "Calling the changed method with valid input",
+                        "executionPath", "The guard prevents the changed method from returning an invalid result",
+                        "effect", "The wrong result is prevented")))));
     }
 
     private Map<String, Object> runDisputed(List<?> counterEvidence) throws Exception {
@@ -591,6 +594,31 @@ public class CandidateVerifierTest {
         assertEquals("success", com.prreview.platform.github.service.GitHubCheckPublisher.conclusion(report));
         assertTrue(com.prreview.platform.github.service.GitHubReviewPublisher.summary("b".repeat(40), report, "")
                 .contains("1 refuted"));
+    }
+
+    @Test
+    void irrelevantSemanticCounterargumentDoesNotSuppressCandidate() throws Exception {
+        var candidate = new java.util.LinkedHashMap<>(finding);
+        candidate.put("claim", "An impossible calendar date is accepted and normalized.");
+        var verifierDecision = Json.write(Map.of("decisions", List.of(Map.of(
+                "index", 0, "verdict", "disputed",
+                "reason", "Date.parse rejects the value",
+                "claimType", "other", "claimNature", "runtime", "occurrences", List.of(),
+                "runtimeEvidence", List.of(),
+                "counterEvidence", List.of(
+                        Map.of("file", "A.java", "line", 2, "column", 1, "text", "Date.parse(value);"),
+                        Map.of("file", "A.java", "line", 3, "column", 1, "text", "Number.isFinite(value);")),
+                "causalExplanation", Map.of(
+                        "trigger", "The validation regex matches",
+                        "executionPath", "Date.parse and Number.isFinite reject invalid input",
+                        "effect", "The impossible date is not returned")))));
+        var verifier = new CandidateVerifier(model(primary(List.of(candidate))),
+                model(verifierDecision), 3096);
+        verifier.setPublicationGate("recall");
+        verifier.setSource(path -> "broken();\nDate.parse(value);\nNumber.isFinite(value);\n");
+        var report = run(verifier);
+        assertTrue(Json.list(report.get("refutedCandidates")).isEmpty());
+        assertEquals(1, Json.list(report.get("findings")).size());
     }
 
     @Test
@@ -731,7 +759,7 @@ public class CandidateVerifierTest {
                     model(supported.apply(independent)), 3096);
             verifier.setSource(path -> "broken();\ncaller(broken());\n");
             verifier.setPublicationGate(gate);
-            assertEquals(gate.equals("evidence") ? 1 : 0, Json.list(run(verifier).get("findings")).size(), gate);
+            assertEquals(1, Json.list(run(verifier).get("findings")).size(), gate);
         }
         for (var evidence : List.<List<?>>of(List.of(), List.of(location(1, 1, "broken();")),
                 List.of(location(2, 1, "invented();")))) {
@@ -848,7 +876,7 @@ public class CandidateVerifierTest {
         var verification = Json.map(report.get("verification"));
         assertEquals("claim-classification-v1", verification.get("primaryClassificationVersion"));
         assertEquals("candidate-verifier-v1", verification.get("promptVersion"));
-        assertEquals("candidate-verification-v2", verification.get("contractVersion"));
+        assertEquals("candidate-verification-v3", verification.get("contractVersion"));
     }
 
     @Test

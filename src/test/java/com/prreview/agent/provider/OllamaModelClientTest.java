@@ -117,6 +117,7 @@ public class OllamaModelClientTest {
         assertEquals(false, request.get("stream"));
         assertEquals(false, request.get("think"));
         assertEquals(8192, Json.map(request.get("options")).get("num_ctx"));
+        assertEquals(false, Json.map(request.get("options")).get("truncate"));
         assertEquals(ReviewEngine.SCHEMA, request.get("format"));
         String system =
                 Json.text(Json.map(Json.list(request.get("messages")).getFirst()), "content");
