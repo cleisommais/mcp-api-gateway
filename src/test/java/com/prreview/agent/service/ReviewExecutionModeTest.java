@@ -29,7 +29,10 @@ class ReviewExecutionModeTest {
 
     private static ReviewModel model(Generation generation) {
         return new ReviewModel() {
-            public String name() { return "synthetic"; }
+            public String name() {
+                return "synthetic";
+            }
+
             public ModelGeneration generate(String system, String input, Map<String, Object> schema) throws Exception {
                 return new ModelGeneration(generation.generate(system, input), 1, 2, 3);
             }
@@ -38,7 +41,8 @@ class ReviewExecutionModeTest {
 
     private static String path(String input) throws java.io.IOException {
         var root = Json.object(input);
-        if (root.get("change") instanceof Map<?, ?> change) root = Json.map(change);
+        if (root.get("change") instanceof Map<?, ?> change)
+            root = Json.map(change);
         assertEquals(HEAD, root.get("headSha"));
         assertEquals(BASE, root.get("baseSha"));
         return Json.text(Json.map(Json.list(root.get("files")).getFirst()), "path");
@@ -100,13 +104,22 @@ class ReviewExecutionModeTest {
                         new FileChange("A.java", "modified", PATCH, true, 1, 1, "source"),
                         new FileChange("B.java", "modified", PATCH, true, 1, 1, "source")));
         return new ChangeSource() {
-            public ChangeSnapshot snapshot() { return snapshot; }
+            public ChangeSnapshot snapshot() {
+                return snapshot;
+            }
+
             public String fileAtCommit(String sha, String path) {
                 assertTrue(List.of(BASE, HEAD).contains(sha));
                 return HEAD.equals(sha) ? "broken();\ncontract();" : "old();\ncontract();";
             }
-            public boolean isCurrent(ChangeSnapshot actual) { assertSame(snapshot, actual); return true; }
-            public void close() {}
+
+            public boolean isCurrent(ChangeSnapshot actual) {
+                assertSame(snapshot, actual);
+                return true;
+            }
+
+            public void close() {
+            }
         };
     }
 
@@ -130,8 +143,14 @@ class ReviewExecutionModeTest {
             for (boolean separated : List.of(false, true)) {
                 var events = new ArrayList<String>();
                 var verifier = new CandidateVerifier(
-                        model((system, input) -> { events.add("primary:" + path(input)); return primary(finding(path(input))); }),
-                        model((system, input) -> { events.add("verify:" + path(input)); return uncertain(); }), 12000);
+                        model((system, input) -> {
+                            events.add("primary:" + path(input));
+                            return primary(finding(path(input)));
+                        }),
+                        model((system, input) -> {
+                            events.add("verify:" + path(input));
+                            return uncertain();
+                        }), 12000);
                 verifier.setPublicationGate("recall");
                 var report = run(verifier, separated, profile, 10);
                 assertEquals(separated
@@ -140,10 +159,12 @@ class ReviewExecutionModeTest {
                 assertEquals("complete", report.get("status"));
                 assertEquals(true, Json.map(report.get("candidateLifecycleSummary")).get("allAccountedFor"));
                 assertEquals(2, Json.list(report.get("findings")).size());
-                if (!separated) legacy = report;
-                else for (String field : List.of("findings", "summaries", "coverage", "segmentCoverage",
-                        "fileReviews", "candidateLifecycle", "candidateOutcomes"))
-                    assertEquals(legacy.get(field), report.get(field), field);
+                if (!separated)
+                    legacy = report;
+                else
+                    for (String field : List.of("findings", "summaries", "coverage", "segmentCoverage",
+                            "fileReviews", "candidateLifecycle", "candidateOutcomes"))
+                        assertEquals(legacy.get(field), report.get(field), field);
             }
         }
     }
@@ -158,17 +179,23 @@ class ReviewExecutionModeTest {
             if (system.contains(prefix)) {
                 events.add("repair:" + path);
                 String json = system.substring(system.indexOf(prefix) + prefix.length()).split("\n")[0];
-                var rejected = Json.<List<Map<String, Object>>>read(json, new io.modelcontextprotocol.json.TypeRef<>() {});
+                var rejected = Json.<List<Map<String, Object>>>read(json, new io.modelcontextprotocol.json.TypeRef<>() {
+                });
                 candidate.put("candidateId", rejected.getFirst().get("candidateId"));
             } else {
                 events.add("primary:" + path);
-                if (path.equals("A.java")) candidate.put("evidence", "not in patch");
+                if (path.equals("A.java"))
+                    candidate.put("evidence", "not in patch");
             }
             return primary(candidate);
-        }), model((system, input) -> { events.add("verify:" + path(input)); return uncertain(); }), 12000);
+        }), model((system, input) -> {
+            events.add("verify:" + path(input));
+            return uncertain();
+        }), 12000);
         verifier.setPublicationGate("recall");
         var report = run(verifier, true, "original", 10);
-        assertEquals(List.of("primary:A.java", "repair:A.java", "primary:B.java", "verify:A.java", "verify:B.java"), events);
+        assertEquals(List.of("primary:A.java", "repair:A.java", "primary:B.java", "verify:A.java", "verify:B.java"),
+                events);
         assertEquals(2, Json.list(report.get("candidateLifecycle")).size());
         var first = Json.map(Json.list(report.get("candidateLifecycle")).getFirst());
         assertEquals("not in patch", Json.map(first.get("original")).get("evidence"));
@@ -183,7 +210,8 @@ class ReviewExecutionModeTest {
             for (String gate : List.of("agreement", "recall")) {
                 var verifier = new CandidateVerifier(model((system, input) -> primary(finding(path(input)))),
                         model((system, input) -> {
-                            if (path(input).equals("B.java")) throw new java.io.IOException("verifier offline");
+                            if (path(input).equals("B.java"))
+                                throw new java.io.IOException("verifier offline");
                             return uncertain();
                         }), 12000);
                 verifier.setPublicationGate(gate);
@@ -197,13 +225,15 @@ class ReviewExecutionModeTest {
                         .mapToInt(batch -> Json.list(batch.get("primaryFindings")).size()).sum());
                 var failure = Json.map(batches.get(1));
                 assertEquals("IOException", failure.get("failure"));
-                assertTrue(failure.get("failureDetail").toString().toLowerCase(java.util.Locale.ROOT).contains("verifier"));
+                assertTrue(failure.get("failureDetail").toString().toLowerCase(java.util.Locale.ROOT)
+                        .contains("verifier"));
                 if (gate.equals("agreement")) {
                     assertEquals("partial", report.get("status"));
                     var segments = Json.list(report.get("segmentCoverage"));
                     assertEquals("analyzed", Json.map(segments.getFirst()).get("status"));
                     assertEquals("partial", Json.map(segments.get(1)).get("status"));
-                } else assertEquals(2, Json.list(report.get("findings")).size());
+                } else
+                    assertEquals(2, Json.list(report.get("findings")).size());
             }
     }
 
@@ -213,9 +243,13 @@ class ReviewExecutionModeTest {
             var events = new ArrayList<String>();
             var verifier = new CandidateVerifier(model((system, input) -> {
                 events.add("primary:" + path(input));
-                if (path(input).equals("B.java")) throw new java.io.IOException("primary offline");
+                if (path(input).equals("B.java"))
+                    throw new java.io.IOException("primary offline");
                 return primary(finding(path(input)));
-            }), model((system, input) -> { events.add("verify:" + path(input)); return uncertain(); }), 12000);
+            }), model((system, input) -> {
+                events.add("verify:" + path(input));
+                return uncertain();
+            }), 12000);
             verifier.setPublicationGate("recall");
             var report = run(verifier, true, "original", failPrimary ? 10 : 1);
             assertEquals(failPrimary
@@ -234,12 +268,17 @@ class ReviewExecutionModeTest {
         var calls = new AtomicInteger();
         var verifier = new CandidateVerifier(model((system, input) -> {
             events.add("primary:" + path(input));
-            if (calls.getAndIncrement() == 0) throw new ReviewModel.RequestTooLarge();
+            if (calls.getAndIncrement() == 0)
+                throw new ReviewModel.RequestTooLarge();
             return primary(finding(path(input)));
-        }), model((system, input) -> { events.add("verify:" + path(input)); return uncertain(); }), 12000);
+        }), model((system, input) -> {
+            events.add("verify:" + path(input));
+            return uncertain();
+        }), 12000);
         verifier.setPublicationGate("recall");
         var report = run(verifier, true, "calibrated", 3);
-        assertEquals(List.of("primary:A.java", "primary:A.java", "primary:B.java", "verify:A.java", "verify:B.java"), events);
+        assertEquals(List.of("primary:A.java", "primary:A.java", "primary:B.java", "verify:A.java", "verify:B.java"),
+                events);
         assertEquals("complete", report.get("status"));
         assertEquals(3, Json.map(report.get("usage")).get("batches"));
         assertEquals(2, Json.list(report.get("candidateLifecycle")).size());
@@ -253,10 +292,20 @@ class ReviewExecutionModeTest {
                 "owner/repo", "open", 1, true,
                 List.of(new FileChange("Large.java", "added", patch, true, 300, 0, "source")));
         var source = new ChangeSource() {
-            public ChangeSnapshot snapshot() { return snapshot; }
-            public String fileAtCommit(String sha, String path) { return ""; }
-            public boolean isCurrent(ChangeSnapshot actual) { return true; }
-            public void close() {}
+            public ChangeSnapshot snapshot() {
+                return snapshot;
+            }
+
+            public String fileAtCommit(String sha, String path) {
+                return "";
+            }
+
+            public boolean isCurrent(ChangeSnapshot actual) {
+                return true;
+            }
+
+            public void close() {
+            }
         };
         var primaryCalls = new AtomicInteger();
         var verificationCalls = new AtomicInteger();
@@ -271,7 +320,8 @@ class ReviewExecutionModeTest {
             return primary(candidate);
         }), model((system, input) -> {
             assertTrue(primaryCalls.get() > 1);
-            if (verificationCalls.getAndIncrement() == 0) throw new java.io.IOException("first segment unavailable");
+            if (verificationCalls.getAndIncrement() == 0)
+                throw new java.io.IOException("first segment unavailable");
             return uncertain();
         }), 12000);
         var report = new ReviewEngine(16384, 40, "original", 4096, 1)
@@ -306,7 +356,8 @@ class ReviewExecutionModeTest {
                     "file", "Helper" + name + ".java", "line", 1, "literal", "")));
         discovery.useRecordedPlans(plans);
         CandidateContext.Reader reader = path -> path.startsWith("Helper")
-                ? "contract" + path.charAt(6) + "();" : "broken();\ncontract();";
+                ? "contract" + path.charAt(6) + "();"
+                : "broken();\ncontract();";
         discovery.setSource(new CandidateContext(reader));
         var verifier = new CandidateVerifier(discovery, model((system, input) -> {
             String path = path(input);
@@ -338,7 +389,8 @@ class ReviewExecutionModeTest {
         }), 12000);
         verifier.setPublicationGate("recall");
         var report = run(verifier, true, "original", 10);
-        assertEquals(List.of("primary:A.java", "primary:B.java", "verify:A.java", "verify:A.java", "verify:B.java"), events);
+        assertEquals(List.of("primary:A.java", "primary:B.java", "verify:A.java", "verify:A.java", "verify:B.java"),
+                events);
         assertEquals(2, Json.list(report.get("findings")).size());
         var batch = Json.map(Json.list(Json.map(report.get("verification")).get("batches")).getFirst());
         assertEquals(List.of(0), Json.map(batch.get("decisionRetry")).get("recovered"));
@@ -350,7 +402,9 @@ class ReviewExecutionModeTest {
         var verifier = new CandidateVerifier(model((system, input) -> {
             primaryCalls.incrementAndGet();
             return primary(finding(path(input)));
-        }), model((system, input) -> { throw new InterruptedException("cancelled"); }), 12000);
+        }), model((system, input) -> {
+            throw new InterruptedException("cancelled");
+        }), 12000);
         String context = Json.write(Map.of("baseSha", BASE, "headSha", HEAD, "files", List.of(
                 Map.of("path", "A.java", "patch", PATCH, "addedLines", Map.of(1, "broken();"),
                         "removedLines", Map.of(1, "old();")))));
@@ -365,7 +419,8 @@ class ReviewExecutionModeTest {
         assertEquals("partial", report.get("status"));
         var batch = Json.map(Json.list(Json.map(report.get("verification")).get("batches")).getFirst());
         assertEquals("InterruptedException", batch.get("failure"));
-        assertEquals("verification-failed", Json.map(Json.list(report.get("candidateLifecycle")).getFirst()).get("status"));
+        assertEquals("verification-failed",
+                Json.map(Json.list(report.get("candidateLifecycle")).getFirst()).get("status"));
         assertEquals(1, Json.list(batch.get("primaryFindings")).size());
         assertEquals(1, primaryCalls.get());
     }
@@ -382,7 +437,8 @@ class ReviewExecutionModeTest {
                     case "/api/tags" -> Map.of("models", List.of());
                     case "/api/chat" -> {
                         calls.incrementAndGet();
-                        var request = Json.object(new String(exchange.getRequestBody().readAllBytes(), StandardCharsets.UTF_8));
+                        var request = Json
+                                .object(new String(exchange.getRequestBody().readAllBytes(), StandardCharsets.UTF_8));
                         var messages = Json.list(request.get("messages"));
                         String input = Json.text(Json.map(messages.getLast()), "content");
                         String content = input.contains("\"candidates\"") ? uncertain() : primary(finding(path(input)));
@@ -393,7 +449,9 @@ class ReviewExecutionModeTest {
                 };
                 byte[] bytes = Json.write(response).getBytes(StandardCharsets.UTF_8);
                 exchange.sendResponseHeaders(200, bytes.length);
-                try (var stream = exchange.getResponseBody()) { stream.write(bytes); }
+                try (var stream = exchange.getResponseBody()) {
+                    stream.write(bytes);
+                }
             });
             server.start();
             try (var service = new ReviewService(Map.of(
@@ -409,7 +467,9 @@ class ReviewExecutionModeTest {
                         Json.list(report.get("candidateLifecycle")).size());
                 assertEquals(24L, Json.map(report.get("usage")).get("promptTokens"));
                 var attempts = Json.list(Json.map(report.get("inference")).get("attempts"));
-                assertEquals(executionMode.equals("phase-separated") ? List.of("primary", "primary") : List.of("primary", "verifier"),
+                assertEquals(
+                        executionMode.equals("phase-separated") ? List.of("primary", "primary")
+                                : List.of("primary", "verifier"),
                         attempts.stream().map(Json::map).map(item -> item.get("role")).toList());
             } finally {
                 server.stop(0);
@@ -430,8 +490,8 @@ class ReviewExecutionModeTest {
                     verifier.setPublicationGate(gate);
                     verifier.setSource(path -> "broken();\ncontract();\n");
                     if (semantic.equals("refuted"))
-                        verifier.setFactualCounterevidenceVerifier((candidate, evidence, payload) ->
-                                Json.text(candidate, "claim").equals("The changed call returns an incorrect result."));
+                        verifier.setFactualCounterevidenceVerifier((candidate, evidence, payload) -> Json
+                                .text(candidate, "claim").equals("The changed call returns an incorrect result."));
 
                     var report = run(verifier, separated, "calibrated", 10);
                     assertEquals(true, Json.map(report.get("candidateLifecycleSummary")).get("allAccountedFor"),
@@ -447,8 +507,10 @@ class ReviewExecutionModeTest {
                         String expectedDisposition = semantic.equals("refuted") ? "suppress"
                                 : semantic.equals("supported") || gate.equals("recall") ? "publish" : "withhold";
                         assertEquals(expectedDisposition, check.get("disposition"));
-                        if (semantic.equals("supported")) assertEquals("verified", check.get("status"));
-                        else assertNotEquals("verified", check.get("status"));
+                        if (semantic.equals("supported"))
+                            assertEquals("verified", check.get("status"));
+                        else
+                            assertNotEquals("verified", check.get("status"));
                     }
                 }
             }
@@ -458,7 +520,9 @@ class ReviewExecutionModeTest {
     @Test
     void verifierFailureInRecallModePublishesCandidatesAsUnavailableNotVerified() throws Exception {
         for (boolean separated : List.of(false, true)) {
-            ReviewModel offline = model((system, input) -> { throw new java.io.IOException("verifier offline"); });
+            ReviewModel offline = model((system, input) -> {
+                throw new java.io.IOException("verifier offline");
+            });
             var verifier = new CandidateVerifier(
                     model((system, input) -> primary(finding(path(input)))), offline, 12000);
             verifier.setPublicationGate("recall");
