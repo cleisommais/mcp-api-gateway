@@ -27,8 +27,9 @@ class CandidateExcerptVerifierTest {
             assertEquals(4, Json.list(report.get("findings")).size());
             var batch = Json.map(Json.list(Json.map(report.get("verification")).get("batches")).getFirst());
             var check = Json.map(Json.list(batch.get("evidenceChecks")).get(1));
+            assertEquals("unavailable", check.get("semanticOutcome"));
             assertEquals(failure.equals("initial") ? "candidate-context-unavailable"
-                    : "pinned-evidence-unavailable", check.get("status"));
+                    : "pinned-evidence-unavailable", check.get("evidenceStatus"));
             assertEquals("IOException", check.get("failure"));
             assertEquals(failure.equals("initial") ? List.of(1) : List.of(),
                     batch.get("contextUnavailableCandidates"));
@@ -100,8 +101,9 @@ class CandidateExcerptVerifierTest {
         assertEquals("complete", ambiguous.get("status"));
         assertTrue(Json.list(ambiguous.get("findings")).isEmpty());
         var batch = Json.map(Json.list(Json.map(ambiguous.get("verification")).get("batches")).getFirst());
-        assertEquals("partial-excerpt-insufficient",
-                Json.map(Json.list(batch.get("evidenceChecks")).getFirst()).get("status"));
+        var unresolved = Json.map(Json.list(batch.get("evidenceChecks")).getFirst());
+        assertEquals("unresolved", unresolved.get("semanticOutcome"));
+        assertEquals("partial-excerpt-insufficient", unresolved.get("evidenceStatus"));
         var locations = List.of(
                 Map.of("file", "A.java", "line", 1, "column", 1, "text", "broken();"),
                 Map.of("file", "A.java", "line", 2, "column", 1, "text", "broken();"));
@@ -129,7 +131,10 @@ class CandidateExcerptVerifierTest {
         var decision = Map.of("decisions", List.of(Map.of(
                 "index", 0, "verdict", "supported", "reason", "checked", "claimType", type,
                 "claimNature", "other", "occurrences", locations, "runtimeEvidence", List.of(),
-                "causalExplanation", Map.of("trigger", "", "executionPath", "", "effect", ""))));
+                "causalExplanation", type.equals("other")
+                        ? Map.of("trigger", "the changed declaration", "executionPath", "the caller uses it",
+                                "effect", "the declared behavior differs")
+                        : Map.of("trigger", "", "executionPath", "", "effect", ""))));
         var calls = new AtomicInteger();
         var second = new java.util.concurrent.atomic.AtomicReference<>("broken();");
         String decisionJson = Json.write(decision);

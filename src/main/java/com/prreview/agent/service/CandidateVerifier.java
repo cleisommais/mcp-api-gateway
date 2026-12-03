@@ -92,6 +92,7 @@ public final class CandidateVerifier implements ReviewModel.Delegating {
     private final Map<Map<String, Object>, List<Segment>> batchSegments = new java.util.IdentityHashMap<>();
     private boolean incomplete;
     private CandidateContext contextReader;
+    private FactualCounterevidenceVerifier factualCounterevidenceVerifier = (candidate, evidence, payload) -> false;
 
     void setSource(CandidateContext.Reader reader) { contextReader = new CandidateContext(reader); }
     void setSource(CandidateContext.Reader reader, List<String> contracts) {
@@ -153,6 +154,10 @@ context. Return an empty requests array when nothing more is needed.
         publicationGate = gate;
     }
 
+    void setFactualCounterevidenceVerifier(FactualCounterevidenceVerifier verifier) {
+        factualCounterevidenceVerifier = java.util.Objects.requireNonNull(verifier);
+    }
+
     void setLineFinder(CandidateContext.LineFinder finder) {
         if (contextReader != null) contextReader.setLineFinder(finder);
     }
@@ -193,6 +198,8 @@ A disputed verdict must cite counterEvidence: one to three exact pinned location
 text) visible in the supplied line-numbered context that demonstrate the claim is false, and at least one
 of them must be a line other than the candidate line. text must be an exact substring of that line
 starting at column. If you cannot cite such lines, return uncertain instead of disputed.
+A disputed verdict and its quotations are only a model-proposed counterargument; they do not
+independently establish that the candidate is factually false.
 The disputed causalExplanation must counter the original candidate claim itself. Matching a nearby line
 or name alone is insufficient. If it explains a different defect or mechanism, return uncertain.
 pinnedInvestigation, when present, contains lookups the application executed against the pinned head
@@ -265,8 +272,51 @@ other for other claims, or uncertain if unclear. Both classifications are requir
         PinnedHeadUnavailable(Exception cause) { super("Pinned head unavailable for repaired coordinate", cause); }
     }
 
-    private record Judgment(boolean eligible, String outcome, String evidenceStatus,
-            Map<String, Object> check, boolean citationRetry) {}
+    private enum SemanticOutcome {
+        SUPPORTED("supported"), REFUTED("refuted"), UNRESOLVED("unresolved"), UNAVAILABLE("unavailable");
+
+        private final String value;
+        SemanticOutcome(String value) { this.value = value; }
+        String value() { return value; }
+    }
+
+    private enum EvidenceValidity {
+        VALID("valid"), INVALID("invalid"), UNASSESSED("not-assessed"), UNAVAILABLE("unavailable");
+
+        private final String value;
+        EvidenceValidity(String value) { this.value = value; }
+        String value() { return value; }
+    }
+
+    private enum Disposition {
+        PUBLISH("publish"), SUPPRESS("suppress"), WITHHOLD("withhold");
+
+        private final String value;
+        Disposition(String value) { this.value = value; }
+        String value() { return value; }
+    }
+
+    @FunctionalInterface
+    interface FactualCounterevidenceVerifier {
+        boolean independentlyEstablishes(Map<String, Object> candidate, List<?> evidence,
+                Map<String, Object> payload) throws Exception;
+    }
+
+    private record Judgment(SemanticOutcome semanticOutcome, EvidenceValidity evidenceValidity,
+            Disposition disposition, String evidenceStatus, Map<String, Object> check, boolean citationRetry) {
+        boolean retained() { return disposition == Disposition.PUBLISH; }
+        boolean verified() {
+            return semanticOutcome == SemanticOutcome.SUPPORTED && evidenceValidity == EvidenceValidity.VALID;
+        }
+        String outcome() {
+            return switch (disposition) {
+                case SUPPRESS -> "refuted";
+                case WITHHOLD -> semanticOutcome == SemanticOutcome.UNAVAILABLE
+                        ? "verification-failed" : "withheld-unproven";
+                case PUBLISH -> verified() ? "published" : "published-unverified";
+            };
+        }
+    }
 
     @Override
     public InputBudget inputBudget(String system, String input, Map<String, Object> schema) throws Exception {
@@ -853,8 +903,7 @@ An omitted candidate remains unresolved and will be preserved by the application
                 var judgment = judged.get(index);
                 if (judgment == null && recall()) {
                     supported.add(candidates.get(index));
-                    evidenceChecks.add(Map.of("index", index, "status", "verifier-decision-unavailable",
-                            "outcome", "published-unverified"));
+                    evidenceChecks.add(unavailableDecision(index, "Missing verifier decision").check());
                     continue;
                 }
                 if (judgment == null) {
@@ -866,15 +915,14 @@ An omitted candidate remains unresolved and will be preserved by the application
                     item.put("line", candidate.get("line"));
                     item.put("detail", problems.get(index));
                     incompleteCandidates.add(item);
-                    evidenceChecks.add(Map.of("index", index, "status", "verifier-decision-unavailable",
-                            "outcome", "verification-failed"));
+                    evidenceChecks.add(unavailableDecision(index, String.valueOf(problems.get(index))).check());
                     continue;
                 }
                 var decision = decided.get(index);
                 decisionList.add(decision);
                 evidenceChecks.add(judgment.check());
-                if (judgment.eligible()) supported.add(candidates.get(index));
-                else if (judgment.outcome().equals("refuted")) {
+                if (judgment.retained()) supported.add(candidates.get(index));
+                else if (judgment.semanticOutcome() == SemanticOutcome.REFUTED) {
                     var kept = new LinkedHashMap<String, Object>();
                     kept.put("file", candidate.get("file"));
                     kept.put("line", candidate.get("line"));
@@ -883,8 +931,7 @@ An omitted candidate remains unresolved and will be preserved by the application
                     kept.put("reason", Json.text(decision, "reason"));
                     kept.put("counterEvidence", decision.get("counterEvidence"));
                     refuted.add(kept);
-                } else if (Set.of("candidate-context-unavailable", "pinned-evidence-unavailable")
-                        .contains(judgment.evidenceStatus())) {
+                } else if (judgment.semanticOutcome() == SemanticOutcome.UNAVAILABLE) {
                     // Missing pinned context is a technical failure, not a model judgment.
                     contextFailures++;
                     incomplete = true;
@@ -900,9 +947,13 @@ An omitted candidate remains unresolved and will be preserved by the application
                     withheld.add(kept);
                 }
             }
+            int verifiedCandidates = 0;
+            for (Object value : evidenceChecks)
+                if (SemanticOutcome.SUPPORTED.value().equals(Json.map(value).get("semanticOutcome")))
+                    verifiedCandidates++;
             record.put("status", contextFailures > 0 ? "context-unavailable"
                     : !incompleteCandidates.isEmpty() ? "partially-verified"
-                    : supported.size() == candidates.size() ? "supported" : "resolved");
+                    : verifiedCandidates == candidates.size() ? "supported" : "resolved");
             if (!incompleteCandidates.isEmpty()) record.put("incompleteCandidates", incompleteCandidates);
             record.put("refuted", refuted);
             record.put("withheld", withheld);
@@ -928,8 +979,7 @@ An omitted candidate remains unresolved and will be preserved by the application
                         ? "Verifier response or pinned context could not be validated." : error.getMessage());
                 var evidenceChecks = new ArrayList<Object>();
                 for (int index = 0; index < candidates.size(); index++)
-                    evidenceChecks.add(Map.of("index", index, "status", "verification-failed",
-                            "outcome", "published-unverified"));
+                    evidenceChecks.add(unavailableDecision(index, error.getClass().getSimpleName()).check());
                 record.put("evidenceChecks", evidenceChecks);
                 var published = new LinkedHashMap<>(output);
                 published.put("findings", new ArrayList<Object>(candidates));
@@ -1049,164 +1099,134 @@ If you cannot establish a verdict with such evidence, return uncertain.
         return decision;
     }
 
-    private static boolean causalCounterargumentMatchesClaim(Map<String, Object> candidate,
-            Map<String, Object> causal) {
-        String claim = Json.text(candidate, "claim");
-        String account = String.join(" ",
-                Json.text(causal, "trigger"),
-                Json.text(causal, "executionPath"),
-                Json.text(causal, "effect"));
-        var stop = Set.of("the", "that", "with", "from", "will", "can", "this", "there", "when", "where",
-                "code", "candidate", "finding", "defect", "bug", "error", "claim", "method", "function");
-        var claimTerms = java.util.Arrays.stream(claim.toLowerCase().replaceAll("[^a-z0-9]+", " ").split("\\s+"))
-                .filter(term -> term.length() >= 4 && !stop.contains(term))
-                .collect(java.util.stream.Collectors.toSet());
-        if (claimTerms.isEmpty()) return false;
-        String normalizedAccount = account.toLowerCase(java.util.Locale.ROOT);
-        int matches = 0;
-        for (String term : claimTerms) if (normalizedAccount.contains(term)) matches++;
-        return matches >= Math.min(3, claimTerms.size());
-    }
-
     private Judgment judge(int index, Map<String, Object> decision, List<Object> candidates, List<String> claimTypes,
             List<String> claimNatures, Map<String, Object> verificationPayload) {
         String verdict = Json.text(decision, "verdict");
-        String type = Json.text(decision, "claimType");
-        String nature = Json.text(decision, "claimNature");
+        String primaryType = claimTypes.get(index);
+        String primaryNature = claimNatures.get(index);
         var occurrences = (List<?>) decision.get("occurrences");
         var runtimeEvidence = (List<?>) decision.get("runtimeEvidence");
         var counterEvidence = (List<?>) decision.get("counterEvidence");
         var causal = Json.map(decision.get("causalExplanation"));
-        boolean eligible = verdict.equals("supported")
-                && !type.equals("uncertain")
-                && !Set.of("uncertain", "test_assertion_change").contains(nature);
+        var candidate = Json.map(candidates.get(index));
         boolean candidateUnavailable = contextReader != null && contextReader.unavailableCandidate(index);
-        if (candidateUnavailable) eligible = false;
-        boolean excerptInsufficient = eligible && contextReader != null
-                && contextReader.usesExcerpt(Json.text(Json.map(candidates.get(index)), "file"))
-                && !type.equals("multiple_occurrences");
-        if (excerptInsufficient) eligible = false;
-        String evidenceStatus = eligible ? "verified"
-                : candidateUnavailable ? "candidate-context-unavailable"
-                : excerptInsufficient ? "partial-excerpt-insufficient"
-                : "classification-or-verdict-not-eligible";
-        String evidenceFailure = candidateUnavailable ? contextReader.unavailableReason(index) : null;
-        try {
-            if (eligible && type.equals("multiple_occurrences"))
-                eligible = contextReader != null
-                        && contextReader.verifyOccurrences(
-                                Json.map(candidates.get(index)), occurrences, verificationPayload);
-            // Occurrences are proof only for duplication claims; elsewhere they stand in for missing runtime evidence.
-            if (!eligible && evidenceStatus.equals("verified"))
-                evidenceStatus = "multiple-occurrence-evidence-unverified";
-            List<?> runtimeProof = runtimeEvidence.isEmpty() && !type.equals("multiple_occurrences")
-                    ? occurrences : runtimeEvidence;
-            if (eligible && nature.equals("runtime"))
-                eligible = !Json.text(causal, "trigger").isBlank()
-                        && !Json.text(causal, "executionPath").isBlank()
-                        && !Json.text(causal, "effect").isBlank() && contextReader != null
-                        && contextReader.verifyRuntimeEvidence(runtimeProof, verificationPayload);
-            else if (eligible) eligible = runtimeEvidence.isEmpty();
-            if (!eligible && evidenceStatus.equals("verified"))
-                evidenceStatus = "runtime-evidence-unverified";
-        } catch (Exception unavailable) {
-            eligible = false;
-            evidenceStatus = "pinned-evidence-unavailable";
-            evidenceFailure = unavailable.getClass().getSimpleName();
-        }
-        // Evidence gate: publication rests on verified independent evidence and a causal account,
-        // not on both models choosing the same classification label.
-        String evidenceGate = "verdict-not-supported";
+        if (candidateUnavailable)
+            return judgment(index, SemanticOutcome.UNAVAILABLE, EvidenceValidity.UNAVAILABLE,
+                    "candidate-context-unavailable", "candidate-context-unavailable", "unavailable",
+                    "not-assessed", "not-established", contextReader.unavailableReason(index), false);
+
         if (verdict.equals("supported")) {
+            if (primaryNature.equals("test_assertion_change"))
+                return judgment(index, SemanticOutcome.UNRESOLVED, EvidenceValidity.UNASSESSED,
+                        "test-assertion-change", "test-assertion-change", "not-assessed",
+                        "not-applicable", "not-applicable", null, false);
+            boolean causalRequired = primaryNature.equals("runtime") || !primaryType.equals("multiple_occurrences");
+            if (causalRequired && (Json.text(causal, "trigger").isBlank()
+                    || Json.text(causal, "executionPath").isBlank() || Json.text(causal, "effect").isBlank()))
+                return judgment(index, SemanticOutcome.UNRESOLVED, EvidenceValidity.INVALID,
+                        "causal-explanation-missing", "causal-explanation-missing", "not-assessed",
+                        "not-applicable", "not-applicable", null, false);
+            if (contextReader == null)
+                return judgment(index, SemanticOutcome.UNAVAILABLE, EvidenceValidity.UNAVAILABLE,
+                        "pinned-evidence-unavailable", "pinned-evidence-unavailable", "unavailable",
+                        "not-assessed", "not-applicable", null, false);
             try {
-                var candidate = Json.map(candidates.get(index));
-                evidenceGate = candidateUnavailable ? "candidate-context-unavailable"
-                        : nature.equals("test_assertion_change")
-                                || "test_assertion_change".equals(claimNatures.get(index))
-                                ? "test-assertion-change"
-                        : contextReader != null && contextReader.usesExcerpt(Json.text(candidate, "file"))
-                                && !type.equals("multiple_occurrences") ? "partial-excerpt-insufficient"
-                        : Json.text(causal, "trigger").isBlank() || Json.text(causal, "executionPath").isBlank()
-                                || Json.text(causal, "effect").isBlank() ? "causal-explanation-missing"
-                        : contextReader == null || !contextReader.verifyIndependentEvidence(
-                                candidate, runtimeEvidence, verificationPayload)
-                                ? "independent-evidence-unverified"
-                        : type.equals("multiple_occurrences") && !contextReader.verifyOccurrences(
-                                candidate, occurrences, verificationPayload)
-                                ? "multiple-occurrence-evidence-unverified"
-                        : "publishable";
+                if (contextReader.usesExcerpt(Json.text(candidate, "file"))
+                        && !primaryType.equals("multiple_occurrences"))
+                    return judgment(index, SemanticOutcome.UNRESOLVED, EvidenceValidity.INVALID,
+                            "partial-excerpt-insufficient", "partial-excerpt-insufficient", "not-assessed",
+                            "not-applicable", "not-applicable", null, false);
+                boolean evidenceValid;
+                String evidenceStatus;
+                if (primaryType.equals("multiple_occurrences")) {
+                    evidenceValid = contextReader.verifyOccurrences(candidate, occurrences, verificationPayload)
+                            && (!primaryNature.equals("runtime")
+                                    || contextReader.verifyIndependentEvidence(candidate, runtimeEvidence, verificationPayload)
+                                            && contextReader.verifyRuntimeEvidence(runtimeEvidence, verificationPayload));
+                    evidenceStatus = "multiple-occurrence-evidence-unverified";
+                } else {
+                    evidenceValid = contextReader.verifyIndependentEvidence(candidate, runtimeEvidence, verificationPayload)
+                            && (!primaryNature.equals("runtime")
+                                    || contextReader.verifyRuntimeEvidence(runtimeEvidence, verificationPayload));
+                    evidenceStatus = "independent-evidence-unverified";
+                }
+                if (!evidenceValid)
+                    return judgment(index, SemanticOutcome.UNRESOLVED, EvidenceValidity.INVALID,
+                            evidenceStatus, evidenceStatus, "invalid-or-irrelevant", "not-applicable",
+                            "not-applicable", null, true);
+                return judgment(index, SemanticOutcome.SUPPORTED, EvidenceValidity.VALID,
+                        "verified", "publishable", "valid", "not-applicable", "not-applicable", null, false);
             } catch (Exception unavailable) {
-                evidenceGate = "pinned-evidence-unavailable";
-                if (publicationGate.equals("evidence")) evidenceFailure = unavailable.getClass().getSimpleName();
+                return judgment(index, SemanticOutcome.UNAVAILABLE, EvidenceValidity.UNAVAILABLE,
+                        "pinned-evidence-unavailable", "pinned-evidence-unavailable", "unavailable",
+                        "not-assessed", "not-applicable", unavailable.getClass().getSimpleName(), false);
             }
         }
-        if (publicationGate.equals("evidence")) {
-            eligible = evidenceGate.equals("publishable");
-            evidenceStatus = eligible ? "verified"
-                    : evidenceGate.equals("verdict-not-supported") ? "classification-or-verdict-not-eligible"
-                    : evidenceGate;
+
+        if (!verdict.equals("disputed"))
+            return judgment(index, SemanticOutcome.UNRESOLVED, EvidenceValidity.UNASSESSED,
+                    "classification-or-verdict-not-eligible", "verdict-not-supported", "not-assessed",
+                    "not-applicable", "not-applicable", null, false);
+        if (contextReader == null)
+            return judgment(index, SemanticOutcome.UNAVAILABLE, EvidenceValidity.UNAVAILABLE,
+                    "pinned-evidence-unavailable", "pinned-evidence-unavailable", "unavailable",
+                    "not-assessed", "not-established", null, false);
+        try {
+            boolean citationValid = contextReader.verifyIndependentEvidence(candidate, counterEvidence, verificationPayload);
+            boolean counterargumentPresent = !Json.text(causal, "trigger").isBlank()
+                    && !Json.text(causal, "executionPath").isBlank()
+                    && !Json.text(causal, "effect").isBlank();
+            boolean independentlyEstablished = citationValid && counterargumentPresent
+                    && factualCounterevidenceVerifier.independentlyEstablishes(
+                            candidate, counterEvidence, verificationPayload);
+            return judgment(index, independentlyEstablished ? SemanticOutcome.REFUTED : SemanticOutcome.UNRESOLVED,
+                    citationValid ? EvidenceValidity.VALID : EvidenceValidity.INVALID,
+                    independentlyEstablished ? "counterevidence-established" : "counterevidence-not-established",
+                    independentlyEstablished ? "counterevidence-established" : "counterevidence-not-established",
+                    citationValid ? "valid" : "invalid-or-irrelevant",
+                    counterargumentPresent ? "model-proposed" : "not-provided",
+                    independentlyEstablished ? "established" : "not-established", null, false);
+        } catch (Exception unavailable) {
+            return judgment(index, SemanticOutcome.UNAVAILABLE, EvidenceValidity.UNAVAILABLE,
+                    "counterevidence-unavailable", "counterevidence-unavailable", "unavailable",
+                    "model-proposed", "not-established", unavailable.getClass().getSimpleName(), false);
         }
-        var evidenceCheck = new LinkedHashMap<String, Object>();
-        evidenceCheck.put("index", index);
-        evidenceCheck.put("status", evidenceStatus);
-        evidenceCheck.put("evidenceGate", evidenceGate);
-        evidenceCheck.put("citationValidity",
-                evidenceStatus.contains("unverified") || evidenceStatus.contains("unavailable")
-                        ? "invalid-or-unavailable" : "valid");
-        evidenceCheck.put("evidenceRelevance",
-                evidenceGate.equals("publishable") ? "relevant" : "unresolved");
-        evidenceCheck.put("causalCounterargument", verdict.equals("disputed") ? "separate-assessment" : "not-applicable");
-        evidenceCheck.put("independentlyEstablishedCounterevidence",
-                verdict.equals("disputed") ? "assessed-below" : "not-applicable");
-        evidenceCheck.put("semanticOutcome",
-                verdict.equals("supported") && evidenceGate.equals("publishable") ? "supported"
-                        : verdict.equals("supported") ? "unresolved"
-                        : verdict.equals("uncertain") ? "unresolved" : "assessed-below");
-        evidenceCheck.put("disposition",
-                verdict.equals("supported") && evidenceGate.equals("publishable") ? "publish"
-                        : verdict.equals("disputed") ? "assessed-below" : "unresolved");
-        if (evidenceFailure != null) evidenceCheck.put("failure", evidenceFailure);
-        String outcome = eligible ? "published" : "unresolved";
-        if (!eligible && verdict.equals("disputed")) {
-            boolean proven = false;
-            try {
-                boolean citationValid = contextReader != null
-                        && contextReader.verifyIndependentEvidence(
-                                Json.map(candidates.get(index)), counterEvidence, verificationPayload);
-                boolean causalCounterargument = !Json.text(causal, "trigger").isBlank()
-                        && !Json.text(causal, "executionPath").isBlank()
-                        && !Json.text(causal, "effect").isBlank()
-                        && causalCounterargumentMatchesClaim(Json.map(candidates.get(index)), causal);
-                boolean independentlyEstablished = citationValid && causalCounterargument;
-                evidenceCheck.put("citationValidity", citationValid ? "valid" : "invalid-or-irrelevant");
-                evidenceCheck.put("evidenceRelevance", causalCounterargument ? "relevant" : "unresolved");
-                evidenceCheck.put("causalCounterargument", causalCounterargument ? "established" : "unsupported");
-                evidenceCheck.put("independentlyEstablishedCounterevidence",
-                        independentlyEstablished ? "established" : "not-established");
-                evidenceCheck.put("semanticOutcome", independentlyEstablished ? "refuted" : "unresolved");
-                evidenceCheck.put("disposition", independentlyEstablished ? "suppress" : "unresolved");
-                proven = independentlyEstablished;
-            } catch (Exception unavailable) {
-                evidenceCheck.put("counterEvidenceFailure", unavailable.getClass().getSimpleName());
-                evidenceCheck.put("semanticOutcome", "unavailable");
-                evidenceCheck.put("disposition", "unresolved");
-            }
-            evidenceCheck.put("counterEvidence", proven ? "verified" : "unverified");
-            if (proven) outcome = "refuted";
-        }
-        if (outcome.equals("unresolved")
-                && !Set.of("candidate-context-unavailable", "pinned-evidence-unavailable").contains(evidenceStatus))
-            outcome = "withheld-unproven";
-        // Recall gate: only a verified counterproof suppresses a candidate; everything else is published.
-        if (recall() && !outcome.equals("published") && !outcome.equals("refuted")) {
-            eligible = true;
-            outcome = "published-unverified";
-        }
-        evidenceCheck.put("outcome", outcome);
-        // Only a supported verdict rejected for its citations is retried; judgments are never re-asked.
-        boolean citationRetry = !eligible && verdict.equals("supported") && Set.of("runtime-evidence-unverified",
-                "multiple-occurrence-evidence-unverified", "independent-evidence-unverified").contains(evidenceStatus);
-        return new Judgment(eligible, outcome, evidenceStatus, evidenceCheck, citationRetry);
+    }
+
+    private Judgment judgment(int index, SemanticOutcome semanticOutcome, EvidenceValidity evidenceValidity,
+            String evidenceStatus, String evidenceGate, String citationValidity, String causalCounterargument,
+            String independentlyEstablishedCounterevidence, String failure, boolean citationRetry) {
+        Disposition disposition = semanticOutcome == SemanticOutcome.REFUTED ? Disposition.SUPPRESS
+                : semanticOutcome == SemanticOutcome.SUPPORTED || recall()
+                        ? Disposition.PUBLISH : Disposition.WITHHOLD;
+        var check = new LinkedHashMap<String, Object>();
+        check.put("index", index);
+        check.put("status", semanticOutcome == SemanticOutcome.SUPPORTED ? "verified" : semanticOutcome.value());
+        check.put("structuralEvidenceValidity", "valid");
+        check.put("semanticEvidenceValidity", evidenceValidity.value());
+        check.put("evidenceStatus", evidenceStatus);
+        check.put("evidenceGate", evidenceGate);
+        check.put("citationValidity", citationValidity);
+        check.put("evidenceRelevance", semanticOutcome == SemanticOutcome.SUPPORTED ? "established" : "unresolved");
+        check.put("causalCounterargument", causalCounterargument);
+        check.put("independentlyEstablishedCounterevidence", independentlyEstablishedCounterevidence);
+        check.put("semanticOutcome", semanticOutcome.value());
+        check.put("disposition", disposition.value());
+        String outcome = switch (disposition) {
+            case SUPPRESS -> "refuted";
+            case WITHHOLD -> semanticOutcome == SemanticOutcome.UNAVAILABLE
+                    ? "verification-failed" : "withheld-unproven";
+            case PUBLISH -> semanticOutcome == SemanticOutcome.SUPPORTED ? "published" : "published-unverified";
+        };
+        check.put("outcome", outcome);
+        if (failure != null) check.put("failure", failure);
+        return new Judgment(semanticOutcome, evidenceValidity, disposition, evidenceStatus, check, citationRetry);
+    }
+
+    private Judgment unavailableDecision(int index, String failure) {
+        return judgment(index, SemanticOutcome.UNAVAILABLE, EvidenceValidity.UNAVAILABLE,
+                "verifier-decision-unavailable", "verifier-decision-unavailable", "not-assessed",
+                "not-assessed", "not-established", failure, false);
     }
 
     private static Map<String, Object> repairCoordinate(

@@ -98,21 +98,25 @@ public class ReviewEngineTest {
 
     @Test
     void oversizedDependencyIsReportedWithoutDroppingChangedPatch() throws Exception {
-        var source = new FakeSource(List.of(file("src/catalog.ts", PATCH, true)), true) {
+        String catalogImport = "import './client';";
+        var source = new FakeSource(List.of(
+                file("src/catalog.ts", "@@ -1 +1 @@\n-old();\n+" + catalogImport, true),
+                file("src/client.ts", "@@ -1 +1 @@\n-old();\n+export const client = true;", true)), true) {
             @Override
             public String fileAtCommit(String sha, String path) {
-                return path.equals("src/catalog.ts") ? "import './client';" : "x".repeat(129 * 1024);
+                return path.equals("src/catalog.ts") ? catalogImport : "x".repeat(129 * 1024);
             }
         };
-        var report = new ReviewEngine(8192, 4).review(source, model((system, input) -> {
+        var report = new ReviewEngine(8192, 4, "original", 1536, 1).review(source, model((system, input) -> {
             var file = Json.map(Json.list(Json.object(input).get("files")).getFirst());
-            assertEquals("broken();", Json.map(file.get("addedLines")).get("1"));
+            assertTrue(Json.map(file.get("addedLines")).containsKey("1"));
             assertFalse(file.containsKey("dependencies"));
             return "{\"summary\":\"OK\",\"findings\":[]}";
         }));
         assertEquals("complete", report.get("status"));
         assertTrue(Json.list(report.get("contextUse")).stream().map(Json::map)
                 .anyMatch(item -> "src/client.ts".equals(item.get("path"))
+                        && "dependency".equals(item.get("side"))
                         && "retention-limit".equals(item.get("status"))));
     }
 
@@ -509,27 +513,106 @@ public class ReviewEngineTest {
     }
 
     @Test
-    void outsideBatchChangedFileIsPinnedSupplementalContextForOneFileBatches() throws Exception {
-        var patch = "@@ -1 +1 @@\n-old();\n+import { Session } from './B';";
-        var files = List.of(file("src/A.ts", patch, true), file("src/B.ts",
-                "@@ -1 +1 @@\n-oldSession();\n+sessionId !== expectedSession;", true));
+    void outsideBatchChangedFileIsSupplementalForOneAndFourFileBatches() throws Exception {
+        String anchor = "import { Dep } from './E';";
+        var files = List.of(
+                file("src/B.ts", "@@ -1 +1 @@\n-old();\n+export const b = 1;", true),
+                file("src/C.ts", "@@ -1 +1 @@\n-old();\n+export const c = 1;", true),
+                file("src/D.ts", "@@ -1 +1 @@\n-old();\n+export const d = 1;", true),
+                file("src/A.ts", "@@ -1 +1 @@\n-old();\n+" + anchor, true),
+                file("src/E.ts", "@@ -1 +1 @@\n-old();\n+export const Dep = 1;", true));
+        for (int filesPerBatch : List.of(1, 4)) {
+            var source = new FakeSource(files, true) {
+                @Override
+                public String fileAtCommit(String sha, String path) {
+                    return switch (path) {
+                        case "src/A.ts" -> anchor + "\nexport const value = Dep;";
+                        case "src/E.ts" -> "export const Dep = 1;\n";
+                        case "src/B.ts" -> "export const b = 1;\n";
+                        case "src/C.ts" -> "export const c = 1;\n";
+                        case "src/D.ts" -> "export const d = 1;\n";
+                        default -> throw new AssertionError(path);
+                    };
+                }
+            };
+            var aRequest = new java.util.concurrent.atomic.AtomicReference<Map<String, Object>>();
+            var aBatchPaths = new java.util.concurrent.atomic.AtomicReference<List<String>>();
+            var allTopLevelPaths = new java.util.HashSet<String>();
+            var report = new ReviewEngine(16384, 100, "original", 4096, filesPerBatch).review(source,
+                    model((system, input) -> {
+                        var request = Json.object(input);
+                        var requestFiles = Json.list(request.get("files")).stream().map(Json::map).toList();
+                        allTopLevelPaths.addAll(requestFiles.stream().map(file -> (String) file.get("path")).toList());
+                        var owner = requestFiles.stream().filter(file -> "src/A.ts".equals(file.get("path")))
+                                .findFirst();
+                        if (owner.isPresent()) {
+                            aRequest.set(owner.get());
+                            aBatchPaths.set(requestFiles.stream().map(file -> (String) file.get("path")).toList());
+                        }
+                        return Json.write(Map.of("summary", "OK", "findings",
+                                owner.isPresent() ? List.of(candidate("src/A.ts", 1, anchor)) : List.of()));
+                    }));
+
+            assertEquals("complete", report.get("status"));
+            assertNotNull(aRequest.get(), "the changed file must receive its own review");
+            assertEquals(filesPerBatch, aBatchPaths.get().size());
+            assertFalse(aBatchPaths.get().contains("src/E.ts"));
+            assertTrue(allTopLevelPaths.contains("src/E.ts"), "the dependency must still be reviewed as a changed file");
+            var supplemental = Json.list(aRequest.get().get("dependencies")).stream().map(Json::map)
+                    .filter(dependency -> "src/E.ts".equals(dependency.get("path"))).findFirst().orElseThrow();
+            assertEquals("supplemental", supplemental.get("ownership"));
+            assertEquals("changed-file-outside-batch", supplemental.get("relationship"));
+            assertEquals("b".repeat(40), supplemental.get("sha"));
+            var findings = (List<?>) report.get("findings");
+            assertEquals(1, findings.size());
+            assertEquals("src/A.ts", ((com.prreview.domain.model.Finding) findings.getFirst()).file());
+            assertEquals(1, ((com.prreview.domain.model.Finding) findings.getFirst()).line());
+            var fileReviews = Json.map(report.get("fileReviews"));
+            assertTrue(Json.list(Json.map(fileReviews.get("src/E.ts")).get("findings")).isEmpty(),
+                    "supplemental context must not transfer finding ownership");
+            assertTrue(report.get("contextUse").toString().contains("included-supplemental"));
+        }
+    }
+
+    @Test
+    void changedDependencyIsOmittedWhenItExceedsTheRemainingContextBudget() throws Exception {
+        String anchor = "import { Dep } from './B';";
+        var files = List.of(
+                file("src/A.ts", "@@ -1 +1 @@\n-old();\n+" + anchor, true),
+                file("src/B.ts", "@@ -1 +1 @@\n-old();\n+export const Dep = 1;", true));
         var source = new FakeSource(files, true) {
             @Override
             public String fileAtCommit(String sha, String path) {
-                return switch (path) {
-                    case "src/A.ts" -> "import { Session } from './B';\nSession.start();";
-                    case "src/B.ts" -> "export class Session { static start() {} }\n";
-                    default -> throw new AssertionError(path);
-                };
+                return path.equals("src/A.ts") ? anchor + "\nexport const value = Dep;"
+                        : "x".repeat(20_000);
             }
         };
-        var report = new ReviewEngine(16384, 100, "original", 4096, 1).review(source,
-                model((system, input) -> {
-                    assertTrue(input.contains("\"path\":\"src/B.ts\""));
-                    return "{\"summary\":\"OK\",\"findings\":[]}";
-                }));
+        var aRequest = new java.util.concurrent.atomic.AtomicReference<Map<String, Object>>();
+        ReviewModel budgeted = new ReviewModel() {
+            @Override
+            public InputBudget inputBudget(String system, String input, Map<String, Object> schema) throws Exception {
+                long bytes = (system + "\n" + input + "\n" + Json.write(schema))
+                        .getBytes(java.nio.charset.StandardCharsets.UTF_8).length;
+                return new InputBudget(8192, 4096, 1024, (bytes + 2) / 3);
+            }
+
+            @Override
+            public ModelGeneration generate(String system, String input, Map<String, Object> schema) throws Exception {
+                var filesInRequest = Json.list(Json.object(input).get("files")).stream().map(Json::map).toList();
+                filesInRequest.stream().filter(file -> "src/A.ts".equals(file.get("path")))
+                        .findFirst().ifPresent(aRequest::set);
+                return new ModelGeneration(Json.write(Map.of("summary", "OK", "findings", List.of())), 1, 1, 1);
+            }
+
+            @Override public String name() { return "budgeted"; }
+        };
+        var report = new ReviewEngine(8192, 10, "original", 4096, 1).review(source, budgeted);
+
         assertEquals("complete", report.get("status"));
-        assertTrue(report.get("contextUse").toString().contains("included-supplemental"));
+        assertNotNull(aRequest.get());
+        assertFalse(aRequest.get().containsKey("dependencies"));
+        assertTrue(report.get("contextUse").toString().contains("budget-omitted"));
+        assertEquals("analyzed", Json.map(Json.list(report.get("segmentCoverage")).getFirst()).get("status"));
     }
 
     @Test

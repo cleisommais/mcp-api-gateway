@@ -193,14 +193,13 @@ public final class OllamaModelClient implements ReviewModel {
             throws Exception {
         Object orderedSchema = canonical(schema);
         return Map.of(
-                "model", model, "stream", false, "think", thinking,
+                "model", model, "stream", false, "think", thinking, "truncate", false,
                 "messages", List.of(
                         Map.of("role", "system", "content",
                                 schemaInPrompt ? system + "\nRequired output JSON schema:\n" + Json.write(orderedSchema) : system),
                         Map.of("role", "user", "content", input)),
                 "format", orderedSchema,
-                "options", Map.of("temperature", 0, "num_ctx", context, "num_predict", outputTokens,
-                        "truncate", false));
+                "options", Map.of("temperature", 0, "num_ctx", context, "num_predict", outputTokens));
     }
 
     public OllamaModelClient withOutputTokens(int tokens) {

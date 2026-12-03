@@ -95,8 +95,8 @@ public class CandidateVerifierTest {
                         "index", 0, "verdict", "supported", "reason", "Established",
                         "claimType", "other", "claimNature", "runtime",
                         "occurrences", List.of(), "counterEvidence", List.of(),
-                        "runtimeEvidence", List.of(Map.of("file", "A.java", "line", 1,
-                                "column", 1, "text", "broken();")),
+                        "runtimeEvidence", List.of(Map.of("file", "A.java", "line", 2,
+                                "column", 1, "text", "caller(broken());")),
                         "causalExplanation", Map.of("trigger", "broken();",
                                 "executionPath", "The changed call is reached",
                                 "effect", "The operation fails")))));
@@ -104,7 +104,7 @@ public class CandidateVerifierTest {
             }
         };
         var verifier = new CandidateVerifier(model(primary(List.of(candidate))), decider, 8192);
-        verifier.setSource(path -> "broken();");
+        verifier.setSource(path -> "broken();\ncaller(broken());");
         var report = run(verifier);
         assertEquals("complete", report.get("status"));
         var retained = (com.prreview.domain.model.Finding) Json.list(report.get("findings")).getFirst();
@@ -175,8 +175,10 @@ public class CandidateVerifierTest {
                         return new ModelGeneration(primary(List.of(repaired)),0,0,0);
                     }
                 };
-                var verifier = new CandidateVerifier(proposing,model(decision("supported")),3096);
+                var verifier = new CandidateVerifier(proposing,
+                        model(supportedDecision(0, location(2, 1, "caller(broken());"))),3096);
                 verifier.setPublicationGate(gate);
+                verifier.setSource(path -> "broken();\ncaller(broken());\n");
                 var report = run(verifier);
                 var lifecycle = Json.list(report.get("candidateLifecycle"));
                 assertEquals(2,lifecycle.size());
@@ -285,6 +287,16 @@ public class CandidateVerifierTest {
                                         "runtimeEvidence", List.of(),
                                         "causalExplanation", Map.of(
                                                 "trigger", "", "executionPath", "", "effect", "")))));
+    }
+
+    private String supportedDecision(int index, Map<String, Object> evidence) throws Exception {
+        return Json.write(Map.of("decisions", List.of(Map.of(
+                "index", index, "verdict", "supported", "reason", "Checked against pinned code",
+                "claimType", "other", "claimNature", "other", "occurrences", List.of(),
+                "runtimeEvidence", List.of(evidence), "counterEvidence", List.of(),
+                "causalExplanation", Map.of(
+                        "trigger", "valid input", "executionPath", "caller invokes changed method",
+                        "effect", "wrong result is returned")))));
     }
 
     private Map<String, Object> run(CandidateVerifier model) throws Exception {
@@ -458,10 +470,12 @@ public class CandidateVerifierTest {
             public String name() { return "checker"; }
             public ModelGeneration generate(String system, String input, Map<String, Object> schema) throws Exception {
                 assertEquals(1, Json.list(Json.object(input).get("candidates")).size());
-                return new ModelGeneration(decision("supported"), 1, 10, 5);
+                return new ModelGeneration(supportedDecision(0, location(2, 1, "caller(broken());")), 1, 10, 5);
             }
         };
-        var report = run(new CandidateVerifier(primaryModel, verifier, 3096));
+        var checked = new CandidateVerifier(primaryModel, verifier, 3096);
+        checked.setSource(path -> "broken();\ncaller(broken());\n");
+        var report = run(checked);
         assertEquals(2, systems.size());
         assertTrue(systems.get(1).contains("not in the patch();"));
         assertFalse(systems.get(1).contains("\"evidence\":\"broken();\""));
@@ -483,8 +497,9 @@ public class CandidateVerifierTest {
     private Map<String, Object> decisionAt(int index, String verdict) {
         return Map.of("index", index, "verdict", verdict, "reason", "Checked against pinned code",
                 "claimType", "other", "claimNature", "other", "occurrences", List.of(),
-                "runtimeEvidence", List.of(), "counterEvidence", List.of(),
-                "causalExplanation", Map.of("trigger", "", "executionPath", "", "effect", ""));
+                "runtimeEvidence", List.of(location(2, 1, "caller(broken());")), "counterEvidence", List.of(),
+                "causalExplanation", Map.of("trigger", "valid input",
+                        "executionPath", "caller invokes changed method", "effect", "wrong result is returned"));
     }
 
     @Test
@@ -503,7 +518,9 @@ public class CandidateVerifierTest {
                     return new ModelGeneration(Json.write(Map.of("decisions", decisions)), 1, 10, 5);
                 }
             };
-            var report = run(new CandidateVerifier(model(primary(List.of(finding, second))), verifier, 3096));
+            var checked = new CandidateVerifier(model(primary(List.of(finding, second))), verifier, 3096);
+            checked.setSource(path -> "broken();\ncaller(broken());\n");
+            var report = run(checked);
             assertEquals(2, systems.size());
             assertTrue(systems.get(1).contains("MISSING OR INVALID FOR THESE CANDIDATE INDEXES: {\"1\""));
             var batch = Json.map(Json.list(Json.map(report.get("verification")).get("batches")).getFirst());
@@ -579,46 +596,70 @@ public class CandidateVerifierTest {
 
     @Test
     void refutationWithVerifiedCounterEvidenceIsTerminalAndRetained() throws Exception {
-        var report = Json.object(Json.write(runDisputed(List.of(Map.of("file", "A.java", "line", 2, "column", 1,
-                "text", "guardAgainstFailure();")))));
-        assertEquals("complete", report.get("status"));
-        assertEquals("analyzed", Json.map(Json.list(report.get("coverage")).getFirst()).get("status"));
-        assertTrue(Json.list(report.get("findings")).isEmpty());
-        var refuted = Json.list(report.get("refutedCandidates"));
-        assertEquals(1, refuted.size());
-        assertEquals(finding.get("claim"), Json.map(refuted.getFirst()).get("claim"));
-        assertEquals(Map.of("published", 0, "publishedUnverified", 0, "publishedUnanchored", 0, "refuted", 1,
-                "withheldUnproven", 0, "notVerified", 0),
-                report.get("candidateOutcomes"));
-        assertEquals("candidate-checks-complete", Json.map(report.get("verification")).get("status"));
-        assertEquals("success", com.prreview.platform.github.service.GitHubCheckPublisher.conclusion(report));
-        assertTrue(com.prreview.platform.github.service.GitHubReviewPublisher.summary("b".repeat(40), report, "")
-                .contains("1 refuted"));
+        for (String gate : List.of("agreement", "evidence", "recall")) {
+            var verifier = new CandidateVerifier(model(primary(List.of(finding))),
+                    model(dispute(List.of(Map.of("file", "A.java", "line", 2, "column", 1,
+                            "text", "guardAgainstFailure();")))), 3096);
+            verifier.setSource(path -> "broken();\nguardAgainstFailure();\n");
+            verifier.setPublicationGate(gate);
+            verifier.setFactualCounterevidenceVerifier((candidate, evidence, payload) -> true);
+            var report = Json.object(Json.write(run(verifier)));
+            assertEquals("complete", report.get("status"), gate);
+            assertEquals("analyzed", Json.map(Json.list(report.get("coverage")).getFirst()).get("status"));
+            assertTrue(Json.list(report.get("findings")).isEmpty());
+            var refuted = Json.list(report.get("refutedCandidates"));
+            assertEquals(1, refuted.size(), gate);
+            assertEquals(finding.get("claim"), Json.map(refuted.getFirst()).get("claim"));
+            assertEquals(Map.of("published", 0, "publishedUnverified", 0, "publishedUnanchored", 0, "refuted", 1,
+                    "withheldUnproven", 0, "notVerified", 0), report.get("candidateOutcomes"));
+            var check = Json.map(Json.list(Json.map(report.get("verification")).get("batches"))
+                    .stream().map(Json::map).flatMap(batch -> Json.list(batch.get("evidenceChecks")).stream())
+                    .findFirst().orElseThrow());
+            assertEquals("refuted", check.get("semanticOutcome"), gate);
+            assertEquals("suppress", check.get("disposition"), gate);
+            assertEquals("refuted", check.get("outcome"), gate);
+            assertEquals("candidate-checks-complete", Json.map(report.get("verification")).get("status"));
+            assertEquals("success", com.prreview.platform.github.service.GitHubCheckPublisher.conclusion(report));
+            assertTrue(com.prreview.platform.github.service.GitHubReviewPublisher.summary("b".repeat(40), report, "")
+                    .contains("1 refuted"));
+        }
     }
 
     @Test
-    void irrelevantSemanticCounterargumentDoesNotSuppressCandidate() throws Exception {
-        var candidate = new java.util.LinkedHashMap<>(finding);
-        candidate.put("claim", "An impossible calendar date is accepted and normalized.");
-        var verifierDecision = Json.write(Map.of("decisions", List.of(Map.of(
-                "index", 0, "verdict", "disputed",
-                "reason", "Date.parse rejects the value",
-                "claimType", "other", "claimNature", "runtime", "occurrences", List.of(),
-                "runtimeEvidence", List.of(),
-                "counterEvidence", List.of(
-                        Map.of("file", "A.java", "line", 2, "column", 1, "text", "Date.parse(value);"),
-                        Map.of("file", "A.java", "line", 3, "column", 1, "text", "Number.isFinite(value);")),
-                "causalExplanation", Map.of(
-                        "trigger", "The validation regex matches",
-                        "executionPath", "Date.parse and Number.isFinite reject invalid input",
-                        "effect", "The impossible date is not returned")))));
-        var verifier = new CandidateVerifier(model(primary(List.of(candidate))),
-                model(verifierDecision), 3096);
-        verifier.setPublicationGate("recall");
-        verifier.setSource(path -> "broken();\nDate.parse(value);\nNumber.isFinite(value);\n");
-        var report = run(verifier);
-        assertTrue(Json.list(report.get("refutedCandidates")).isEmpty());
-        assertEquals(1, Json.list(report.get("findings")).size());
+    void lexicalOverlapAndModelQuotedRuntimeClaimsCannotRefuteCandidates() throws Exception {
+        for (String effect : List.of(
+                "The impossible date is not returned.",
+                "The impossible calendar date is not returned.",
+                "Parsing yields a finite timestamp, so the input is considered acceptable.")) {
+            var candidate = new java.util.LinkedHashMap<>(finding);
+            candidate.put("claim", "An impossible calendar date is accepted and normalized.");
+            candidate.put("claimNature", "runtime");
+            var verifierDecision = Json.write(Map.of("decisions", List.of(Map.of(
+                    "index", 0, "verdict", "disputed",
+                    "reason", "Date.parse rejects the value",
+                    "claimType", "other", "claimNature", "runtime", "occurrences", List.of(),
+                    "runtimeEvidence", List.of(),
+                    "counterEvidence", List.of(
+                            Map.of("file", "A.java", "line", 2, "column", 1, "text", "Date.parse(value);"),
+                            Map.of("file", "A.java", "line", 3, "column", 1, "text", "Number.isFinite(value);")),
+                    "causalExplanation", Map.of(
+                            "trigger", "The validation regex matches",
+                            "executionPath", "Date.parse and Number.isFinite reject invalid input",
+                            "effect", effect)))));
+            var verifier = new CandidateVerifier(model(primary(List.of(candidate))),
+                    model(verifierDecision), 3096);
+            verifier.setPublicationGate("recall");
+            verifier.setSource(path -> "broken();\nDate.parse(value);\nNumber.isFinite(value);\n");
+            var report = run(verifier);
+            assertTrue(Json.list(report.get("refutedCandidates")).isEmpty(), effect);
+            assertEquals(1, Json.list(report.get("findings")).size(), effect);
+            var check = Json.map(Json.list(Json.map(report.get("verification")).get("batches"))
+                    .stream().map(Json::map).flatMap(batch -> Json.list(batch.get("evidenceChecks")).stream())
+                    .findFirst().orElseThrow());
+            assertEquals("unresolved", check.get("semanticOutcome"), effect);
+            assertEquals("publish", check.get("disposition"), effect);
+            assertEquals("published-unverified", check.get("outcome"), effect);
+        }
     }
 
     @Test
@@ -643,6 +684,7 @@ public class CandidateVerifierTest {
         var trimmed = new CandidateVerifier(model(primary(List.of(finding))), model(dispute(List.of(
                 Map.of("file", "A.java", "line", 2, "column", 1, "text", "finally {")))), 3096);
         trimmed.setSource(path -> "broken();\n    } finally {\n");
+        trimmed.setFactualCounterevidenceVerifier((candidate, evidence, payload) -> true);
         assertEquals(1, Json.list(run(trimmed).get("refutedCandidates")).size());
 
         // A unique candidate line does not refute duplicated entities or behavior: it stays unproven.
@@ -659,7 +701,61 @@ public class CandidateVerifierTest {
     }
 
     @Test
-    void investigationSuppliesPinnedTreeEvidenceThatCanRefuteACandidate() throws Exception {
+    void validButIrrelevantQuotationDoesNotEstablishFactualCounterevidence() throws Exception {
+        var decision = Json.write(Map.of("decisions", List.of(Map.of(
+                "index", 0, "verdict", "disputed", "reason", "The unrelated declaration disproves the claim",
+                "claimType", "other", "claimNature", "runtime", "occurrences", List.of(),
+                "runtimeEvidence", List.of(),
+                "counterEvidence", List.of(Map.of(
+                        "file", "A.java", "line", 2, "column", 1, "text", "int harmless = 1;")),
+                "causalExplanation", Map.of(
+                        "trigger", "The method is called",
+                        "executionPath", "An unrelated local declaration executes before the call",
+                        "effect", "The defect cannot occur")))));
+        var verifier = new CandidateVerifier(model(primary(List.of(finding))), model(decision), 3096);
+        verifier.setPublicationGate("recall");
+        verifier.setSource(path -> "broken();\nint harmless = 1;\n");
+        var report = run(verifier);
+        var check = Json.map(Json.list(Json.map(report.get("verification")).get("batches"))
+                .stream().map(Json::map).flatMap(batch -> Json.list(batch.get("evidenceChecks")).stream())
+                .findFirst().orElseThrow());
+        assertEquals("valid", check.get("citationValidity"));
+        assertEquals("not-established", check.get("independentlyEstablishedCounterevidence"));
+        assertEquals("unresolved", check.get("semanticOutcome"));
+        assertEquals("published-unverified", check.get("outcome"));
+        assertEquals(1, Json.list(report.get("findings")).size());
+    }
+
+    @Test
+    void runtimeCandidateReclassifiedAsOtherCannotBypassCausalEvidence() throws Exception {
+        for (Map<String, String> causal : List.of(
+                Map.of("trigger", "", "executionPath", "", "effect", ""),
+                Map.of("trigger", "valid input", "executionPath", "caller invokes changed method",
+                        "effect", "wrong result is returned"))) {
+            var candidate = new java.util.LinkedHashMap<>(finding);
+            candidate.put("claimNature", "runtime");
+            var response = Json.write(Map.of("decisions", List.of(Map.of(
+                    "index", 0, "verdict", "supported", "reason", "The claim is supported",
+                    "claimType", "other", "claimNature", "other", "occurrences", List.of(),
+                    "runtimeEvidence", List.of(), "counterEvidence", List.of(),
+                    "causalExplanation", causal))));
+            var verifier = new CandidateVerifier(model(primary(List.of(candidate))), model(response), 3096);
+            verifier.setPublicationGate("recall");
+            verifier.setSource(path -> "broken();\ncaller(broken());\n");
+            var report = run(verifier);
+            var check = Json.map(Json.list(Json.map(report.get("verification")).get("batches"))
+                    .stream().map(Json::map).flatMap(batch -> Json.list(batch.get("evidenceChecks")).stream())
+                    .findFirst().orElseThrow());
+            assertEquals("valid", check.get("structuralEvidenceValidity"));
+            assertEquals("unresolved", check.get("semanticOutcome"));
+            assertEquals("publish", check.get("disposition"));
+            assertEquals("published-unverified", check.get("outcome"));
+            assertEquals(1, Json.list(report.get("findings")).size());
+        }
+    }
+
+    @Test
+    void investigationSuppliesPinnedCitationButCannotRefuteWithoutFactualVerification() throws Exception {
         var decisionInputs = new java.util.ArrayList<String>();
         var searched = new java.util.ArrayList<String>();
         String requests = Json.write(Map.of("requests", List.of(
@@ -693,8 +789,13 @@ public class CandidateVerifierTest {
         assertEquals("guardAgainstFailure", first.get("search"));
         assertEquals(true, first.get("indexComplete"));
         assertTrue(Json.write(first.get("results")).contains("3:   guardAgainstFailure();"));
-        // Counter-evidence in an unchanged file is accepted only because the lookup made that line visible.
-        assertEquals(1, Json.list(report.get("refutedCandidates")).size());
+        // The lookup validates the quotation's provenance, not the model's claim that it disproves the defect.
+        assertTrue(Json.list(report.get("refutedCandidates")).isEmpty());
+        assertEquals(1, Json.list(report.get("withheldCandidates")).size());
+        var decision = Json.map(Json.list(Json.map(report.get("verification")).get("batches"))
+                .stream().map(Json::map).flatMap(batch -> Json.list(batch.get("evidenceChecks")).stream())
+                .findFirst().orElseThrow());
+        assertEquals("unresolved", decision.get("semanticOutcome"));
         var batch = Json.map(Json.list(Json.map(report.get("verification")).get("batches")).getFirst());
         assertEquals(2, Json.list(batch.get("investigation")).size());
 
@@ -759,7 +860,15 @@ public class CandidateVerifierTest {
                     model(supported.apply(independent)), 3096);
             verifier.setSource(path -> "broken();\ncaller(broken());\n");
             verifier.setPublicationGate(gate);
-            assertEquals(1, Json.list(run(verifier).get("findings")).size(), gate);
+            var report = run(verifier);
+            assertEquals(1, Json.list(report.get("findings")).size(), gate);
+            var check = Json.map(Json.list(Json.map(report.get("verification")).get("batches"))
+                    .stream().map(Json::map).flatMap(batch -> Json.list(batch.get("evidenceChecks")).stream())
+                    .findFirst().orElseThrow());
+            assertEquals("supported", check.get("semanticOutcome"), gate);
+            assertEquals("verified", check.get("status"), gate);
+            assertEquals("publish", check.get("disposition"), gate);
+            assertEquals("published", check.get("outcome"), gate);
         }
         for (var evidence : List.<List<?>>of(List.of(), List.of(location(1, 1, "broken();")),
                 List.of(location(2, 1, "invented();")))) {
@@ -783,6 +892,12 @@ public class CandidateVerifierTest {
         assertTrue(Json.list(report.get("withheldCandidates")).isEmpty());
         assertEquals(1, Json.map(report.get("candidateOutcomes")).get("publishedUnverified"));
         assertEquals("complete", report.get("status"));
+        var unresolved = Json.map(Json.list(Json.map(report.get("verification")).get("batches"))
+                .stream().map(Json::map).flatMap(batch -> Json.list(batch.get("evidenceChecks")).stream())
+                .findFirst().orElseThrow());
+        assertEquals("unresolved", unresolved.get("semanticOutcome"));
+        assertEquals("unresolved", unresolved.get("status"));
+        assertEquals("publish", unresolved.get("disposition"));
 
         var failing = new ReviewModel() {
             @Override public String name() { return "failing"; }
@@ -796,6 +911,13 @@ public class CandidateVerifierTest {
         report = run(broken);
         assertEquals(1, Json.list(report.get("findings")).size());
         assertEquals("complete", report.get("status"));
+        var unavailable = Json.map(Json.list(Json.map(report.get("verification")).get("batches"))
+                .stream().map(Json::map).flatMap(batch -> Json.list(batch.get("evidenceChecks")).stream())
+                .findFirst().orElseThrow());
+        assertEquals("unavailable", unavailable.get("semanticOutcome"));
+        assertEquals("unavailable", unavailable.get("status"));
+        assertEquals("publish", unavailable.get("disposition"));
+        assertEquals("published-unverified", unavailable.get("outcome"));
 
         var strict = new CandidateVerifier(model(primary(List.of(finding))), failing, 3096);
         assertTrue(Json.list(run(strict).get("findings")).isEmpty());
@@ -863,12 +985,10 @@ public class CandidateVerifierTest {
 
     @Test
     void agreementPreservesFindingAndIncludesBothCallsInUsage() throws Exception {
-        var report =
-                run(
-                        new CandidateVerifier(
-                                model(primary(List.of(finding))),
-                                model(decision("supported")),
-                                3096));
+        var verifier = new CandidateVerifier(model(primary(List.of(finding))),
+                model(supportedDecision(0, location(2, 1, "caller(broken());"))), 3096);
+        verifier.setSource(path -> "broken();\ncaller(broken());\n");
+        var report = run(verifier);
         assertEquals("complete", report.get("status"));
         assertEquals(1, Json.list(report.get("findings")).size());
         assertEquals(20L, Json.map(report.get("usage")).get("promptTokens"));
@@ -914,12 +1034,13 @@ public class CandidateVerifierTest {
     @Test
     void disagreementIsVisibleAndCannotBecomeACleanZeroFindingReview() throws Exception {
         for (String verdict : List.of("disputed", "uncertain")) {
-            var report =
-                    run(
-                            new CandidateVerifier(
-                                    model(primary(List.of(finding))),
-                                    model(decision(verdict)),
-                                    3096));
+            var verifier = new CandidateVerifier(model(primary(List.of(finding))),
+                    model(dispute(List.of())), 3096);
+            if (verdict.equals("uncertain"))
+                verifier = new CandidateVerifier(model(primary(List.of(finding))),
+                        model(decision(verdict)), 3096);
+            verifier.setSource(path -> "broken();\nguardAgainstFailure();\n");
+            var report = run(verifier);
             assertEquals("complete", report.get("status"));
             assertEquals(0, Json.list(report.get("findings")).size());
             var batch =
@@ -1110,8 +1231,10 @@ public class CandidateVerifierTest {
             assertEquals("complete", report.get("status"));
             assertTrue(Json.list(report.get("findings")).isEmpty());
             var batch = Json.map(Json.list(Json.map(report.get("verification")).get("batches")).getFirst());
-            assertEquals("multiple-occurrence-evidence-unverified",
-                    Json.map(Json.list(batch.get("evidenceChecks")).getFirst()).get("status"));
+            var check = Json.map(Json.list(batch.get("evidenceChecks")).getFirst());
+            assertEquals("unresolved", check.get("status"));
+            assertEquals("invalid", check.get("semanticEvidenceValidity"));
+            assertEquals("multiple-occurrence-evidence-unverified", check.get("evidenceStatus"));
         }
     }
 
@@ -1136,7 +1259,7 @@ public class CandidateVerifierTest {
 
     @Test
     void runtimeClaimsNeedAgreementAndPinnedCausalEvidence() throws Exception {
-        var evidence = List.of(location(1, 1, "broken();"));
+        var evidence = List.of(location(2, 1, "caller(broken());"));
         for (var report : List.of(
                 checkStructured("broken();", "broken();", "runtime", "runtime", List.of(), List.of(), "", 4000),
                 checkStructured("broken();", "broken();", "runtime", "runtime", List.of(), evidence, "", 4000),
@@ -1147,16 +1270,17 @@ public class CandidateVerifierTest {
             assertEquals("complete", report.get("status"));
             assertTrue(Json.list(report.get("findings")).isEmpty());
         }
-        var supported = checkStructured("broken();", "broken();", "runtime", "runtime",
+        var supported = checkStructured("broken();\ncaller(broken());", "broken();", "runtime", "runtime",
                 List.of(), evidence, "A call reaches broken() and returns a wrong result.", 4000);
         assertEquals("complete", supported.get("status"));
         assertEquals(1, Json.list(supported.get("findings")).size());
-        var echoedOccurrence = checkStructured("broken();", "broken();", "runtime", "runtime",
-                evidence, evidence, "A call reaches broken() and returns a wrong result.", 4000);
-        assertEquals(1, Json.list(echoedOccurrence.get("findings")).size());
-        var occurrenceAsProof = checkStructured("broken();", "broken();", "runtime", "runtime",
+        var echoedOccurrence = checkStructured("broken();\ncaller(broken());", "broken();", "runtime", "runtime",
+                evidence, List.of(location(1, 1, "broken();")),
+                "A call reaches broken() and returns a wrong result.", 4000);
+        assertTrue(Json.list(echoedOccurrence.get("findings")).isEmpty());
+        var occurrenceAsProof = checkStructured("broken();\ncaller(broken());", "broken();", "runtime", "runtime",
                 evidence, List.of(), "A call reaches broken() and returns a wrong result.", 4000);
-        assertEquals(1, Json.list(occurrenceAsProof.get("findings")).size());
+        assertTrue(Json.list(occurrenceAsProof.get("findings")).isEmpty());
     }
 
     @Test
@@ -1177,8 +1301,10 @@ public class CandidateVerifierTest {
                         List.of(), List.of(location(9, 1, "ok();")), causal, 4000))) {
             assertTrue(Json.list(report.get("findings")).isEmpty());
             var batch = Json.map(Json.list(Json.map(report.get("verification")).get("batches")).getFirst());
-            assertEquals("runtime-evidence-unverified",
-                    Json.map(Json.list(batch.get("evidenceChecks")).getFirst()).get("status"));
+            var check = Json.map(Json.list(batch.get("evidenceChecks")).getFirst());
+            assertEquals("unresolved", check.get("status"));
+            assertEquals("invalid", check.get("semanticEvidenceValidity"));
+            assertEquals("independent-evidence-unverified", check.get("evidenceStatus"));
         }
     }
 
@@ -1190,9 +1316,9 @@ public class CandidateVerifierTest {
                 occurrences, List.of(), "trigger and effect", 4000);
         assertEquals("complete", missingRuntime.get("status"));
         assertTrue(Json.list(missingRuntime.get("findings")).isEmpty());
-        var supported = checkStructured("broken();\nbroken();", "broken();",
+        var supported = checkStructured("broken();\nbroken();\ncaller(broken());", "broken();",
                 "multiple_occurrences", "runtime", "multiple_occurrences", "runtime",
-                occurrences, List.of(location(1, 1, "broken();")), "trigger and effect", 4000);
+                occurrences, List.of(location(3, 1, "caller(broken());")), "trigger and effect", 4000);
         assertEquals("complete", supported.get("status"));
     }
 
@@ -1246,12 +1372,13 @@ public class CandidateVerifierTest {
     }
 
     @Test
-    void repairsOnlyUniqueExactAddedLineThenChecksHeadAndVerifier() throws Exception {
+    void repairsOnlyUniqueExactAddedLineWithoutPromotingUnsupportedClaims() throws Exception {
         String patch = "@@ -0,0 +1,2 @@\n+other();\n+broken();";
         var result = checkRepair(patch, "other();\nbroken();", "A.java", 33, "broken();", true, "supported");
         assertEquals(1, result.verifierCalls());
         assertEquals("complete", result.report().get("status"));
-        assertEquals(2, Json.map(Json.list(result.report().get("findings")).getFirst()).get("line"));
+        assertTrue(Json.list(result.report().get("findings")).isEmpty());
+        assertEquals(2, Json.map(Json.list(result.report().get("withheldCandidates")).getFirst()).get("line"));
         var batch = Json.map(Json.list(Json.map(result.report().get("verification")).get("batches")).getFirst());
         assertEquals(33, Json.map(Json.list(batch.get("primaryFindings")).getFirst()).get("line"));
         var repair = Json.map(Json.list(batch.get("coordinateRepairs")).getFirst());

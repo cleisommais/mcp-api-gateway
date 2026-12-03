@@ -108,7 +108,10 @@ public class OllamaModelClientTest {
     @Test
     void sendsSchemaAndExplicitContextToOnlyConfiguredEndpoint() throws Exception {
         var captured = new AtomicReference<Map<String, Object>>();
-        var model = start(captured, 200, "stop");
+        start(captured, 200, "stop");
+        var model = new OllamaModelClient(
+                URI.create("http://127.0.0.1:" + server.getAddress().getPort() + "/"),
+                "fake", 32768, Duration.ofSeconds(2), false, 8192);
         var result = model.generate("policy", "data", ReviewEngine.SCHEMA);
         assertEquals("{}", result.content());
         assertEquals(123L, result.loadMillis());
@@ -116,8 +119,10 @@ public class OllamaModelClientTest {
         assertEquals("fake", request.get("model"));
         assertEquals(false, request.get("stream"));
         assertEquals(false, request.get("think"));
-        assertEquals(8192, Json.map(request.get("options")).get("num_ctx"));
-        assertEquals(false, Json.map(request.get("options")).get("truncate"));
+        assertEquals(false, request.get("truncate"));
+        assertFalse(Json.map(request.get("options")).containsKey("truncate"));
+        assertEquals(32768, Json.map(request.get("options")).get("num_ctx"));
+        assertEquals(8192, Json.map(request.get("options")).get("num_predict"));
         assertEquals(ReviewEngine.SCHEMA, request.get("format"));
         String system =
                 Json.text(Json.map(Json.list(request.get("messages")).getFirst()), "content");
@@ -128,6 +133,31 @@ public class OllamaModelClientTest {
         assertEquals(java.util.List.of("findings", "summary"),
                 new java.util.ArrayList<>(Json.map(Json.map(request.get("format")).get("properties")).keySet()),
                 "Schema order must be stable across JVM processes");
+    }
+
+    @Test
+    void preservesProductionContextAndRoleOutputAllowances() throws Exception {
+        var captured = new AtomicReference<Map<String, Object>>();
+        start(captured, 200, "stop");
+        var primary = new OllamaModelClient(
+                URI.create("http://127.0.0.1:" + server.getAddress().getPort() + "/"),
+                "fake", 32768, Duration.ofSeconds(2), false, 8192);
+        primary.generate("policy", "primary", ReviewEngine.SCHEMA);
+        var primaryRequest = captured.get();
+        assertEquals(false, primaryRequest.get("truncate"));
+        assertEquals(32768, Json.map(primaryRequest.get("options")).get("num_ctx"));
+        assertEquals(8192, Json.map(primaryRequest.get("options")).get("num_predict"));
+        assertFalse(Json.map(primaryRequest.get("options")).containsKey("truncate"));
+
+        primary.withOutputTokens(4096).generate("policy", "verifier", ReviewEngine.SCHEMA);
+        var verifierRequest = captured.get();
+        assertEquals(4096, Json.map(verifierRequest.get("options")).get("num_predict"));
+        assertFalse(Json.map(verifierRequest.get("options")).containsKey("truncate"));
+
+        primary.withOutputTokens(12288).generate("policy", "recovery", ReviewEngine.SCHEMA);
+        var recoveryRequest = captured.get();
+        assertEquals(12288, Json.map(recoveryRequest.get("options")).get("num_predict"));
+        assertFalse(Json.map(recoveryRequest.get("options")).containsKey("truncate"));
     }
 
     @Test

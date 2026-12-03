@@ -63,6 +63,32 @@ class ReviewExecutionModeTest {
                 "causalExplanation", Map.of("trigger", "", "executionPath", "", "effect", "")))));
     }
 
+    private static String outcomeResponse(String input, String verdict) throws java.io.IOException {
+        var candidates = Json.list(Json.object(input).get("candidates"));
+        var decisions = new ArrayList<Object>();
+        for (int index = 0; index < candidates.size(); index++) {
+            String path = Json.text(Json.map(candidates.get(index)), "file");
+            var decision = new LinkedHashMap<String, Object>();
+            decision.put("index", index);
+            decision.put("verdict", verdict);
+            decision.put("reason", "Checked against pinned context.");
+            decision.put("claimType", "other");
+            decision.put("claimNature", "other");
+            decision.put("occurrences", List.of());
+            decision.put("runtimeEvidence", List.of(Map.of(
+                    "file", path, "line", 2, "column", 1, "text", "contract();")));
+            decision.put("counterEvidence", verdict.equals("disputed")
+                    ? List.of(Map.of("file", path, "line", 2, "column", 1, "text", "contract();"))
+                    : List.of());
+            decision.put("causalExplanation", verdict.equals("uncertain")
+                    ? Map.of("trigger", "", "executionPath", "", "effect", "")
+                    : Map.of("trigger", "valid input", "executionPath", "caller invokes changed method",
+                            "effect", "the result differs from the contract"));
+            decisions.add(decision);
+        }
+        return Json.write(Map.of("decisions", decisions));
+    }
+
     private static ChangeSource source() {
         var snapshot = new ChangeSnapshot("github", "owner/repo", 1, "Change", "", BASE, HEAD,
                 "owner/repo", "open", 2, true, List.of(
@@ -379,6 +405,68 @@ class ReviewExecutionModeTest {
             } finally {
                 server.stop(0);
             }
+        }
+    }
+
+    @Test
+    void semanticDecisionAndDispositionStayConsistentAcrossExecutionModesAndGates() throws Exception {
+        for (boolean separated : List.of(false, true)) {
+            for (String gate : List.of("agreement", "evidence", "recall")) {
+                for (String semantic : List.of("supported", "refuted", "unresolved")) {
+                    String verdict = semantic.equals("supported") ? "supported"
+                            : semantic.equals("refuted") ? "disputed" : "uncertain";
+                    ReviewModel checker = model((system, input) -> outcomeResponse(input, verdict));
+                    var verifier = new CandidateVerifier(
+                            model((system, input) -> primary(finding(path(input)))), checker, 12000);
+                    verifier.setPublicationGate(gate);
+                    verifier.setSource(path -> "broken();\ncontract();\n");
+                    if (semantic.equals("refuted"))
+                        verifier.setFactualCounterevidenceVerifier((candidate, evidence, payload) ->
+                                Json.text(candidate, "claim").equals("The changed call returns an incorrect result."));
+
+                    var report = run(verifier, separated, "calibrated", 10);
+                    assertEquals(true, Json.map(report.get("candidateLifecycleSummary")).get("allAccountedFor"),
+                            separated + ":" + gate + ":" + semantic);
+                    var checks = Json.list(Json.map(report.get("verification")).get("batches")).stream()
+                            .map(Json::map)
+                            .flatMap(batch -> Json.list(batch.getOrDefault("evidenceChecks", List.of())).stream())
+                            .map(Json::map).toList();
+                    assertEquals(2, checks.size(), separated + ":" + gate + ":" + semantic);
+                    for (var check : checks) {
+                        assertEquals("valid", check.get("structuralEvidenceValidity"));
+                        assertEquals(semantic, check.get("semanticOutcome"));
+                        String expectedDisposition = semantic.equals("refuted") ? "suppress"
+                                : semantic.equals("supported") || gate.equals("recall") ? "publish" : "withhold";
+                        assertEquals(expectedDisposition, check.get("disposition"));
+                        if (semantic.equals("supported")) assertEquals("verified", check.get("status"));
+                        else assertNotEquals("verified", check.get("status"));
+                    }
+                }
+            }
+        }
+    }
+
+    @Test
+    void verifierFailureInRecallModePublishesCandidatesAsUnavailableNotVerified() throws Exception {
+        for (boolean separated : List.of(false, true)) {
+            ReviewModel offline = model((system, input) -> { throw new java.io.IOException("verifier offline"); });
+            var verifier = new CandidateVerifier(
+                    model((system, input) -> primary(finding(path(input)))), offline, 12000);
+            verifier.setPublicationGate("recall");
+            verifier.setSource(path -> "broken();\ncontract();\n");
+
+            var report = run(verifier, separated, "calibrated", 10);
+            var checks = Json.list(Json.map(report.get("verification")).get("batches")).stream()
+                    .map(Json::map)
+                    .flatMap(batch -> Json.list(batch.getOrDefault("evidenceChecks", List.of())).stream())
+                    .map(Json::map).toList();
+            assertEquals(2, checks.size());
+            for (var check : checks) {
+                assertEquals("unavailable", check.get("semanticOutcome"));
+                assertEquals("publish", check.get("disposition"));
+                assertNotEquals("verified", check.get("status"));
+            }
+            assertEquals(2, Json.list(report.get("findings")).size());
         }
     }
 }

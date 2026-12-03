@@ -359,6 +359,7 @@ final class CandidateContext {
         boolean independent = false;
         for (Object value : evidence) {
             var location = location(value, payload, true);
+            if (location == null) location = runtimeLocation(value, payload);
             if (location == null) return false;
             boolean candidateLine = location.path().equals(candidate.get("file"))
                     && location.line() == ((Number) candidate.get("line")).intValue();
