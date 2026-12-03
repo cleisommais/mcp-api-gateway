@@ -11,7 +11,7 @@ import java.util.Map;
 import java.util.TreeMap;
 
 /** Opt-in discovery of additional defects using context retrieved before the second pass. */
-final class DiscoveryReviewer implements ReviewModel {
+final class DiscoveryReviewer implements ReviewModel.Delegating {
     static final String VERSION = "contextual-discovery-v2";
     private static final int INPUT_BYTES = 28_000;
     private static final String PLAN = """
@@ -69,6 +69,8 @@ Return the original review schema, including the claim classifications requested
     }
 
     @Override public String name() { return primary.name(); }
+
+    @Override public ReviewModel delegate() { return primary; }
 
     @Override public InputBudget inputBudget(String system, String input, Map<String, Object> schema) throws Exception {
         return primary.inputBudget(system, input, schema);

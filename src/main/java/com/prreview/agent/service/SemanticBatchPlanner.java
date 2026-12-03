@@ -13,9 +13,11 @@ final class SemanticBatchPlanner {
     private static final Pattern PACKAGE = Pattern.compile("(?m)^\\s*package\\s+([\\w.]+)\\s*;");
     private static final Pattern IMPORT = Pattern.compile("(?m)^\\s*import\\s+(?:static\\s+)?([\\w.]+)(?:\\.\\*)?\\s*;");
     private static final Pattern MODULE_IMPORT = Pattern.compile(
-            "(?m)^\\s*(?:import|export)\\s+(?:[^\\n]*?\\s+from\\s+)?['\"]([^'\"]+)['\"]");
+            "(?m)^[\\t ]*(?:import|export)[\\t ]+(?:(?:[^\\n;{}]*\\{[^{};]*\\}|[^\\n;]*?)\\s+from\\s+)?['\"]([^'\"\\r\\n]+)['\"]");
     private static final Pattern REQUIRE_IMPORT = Pattern.compile(
             "\\brequire\\(\\s*['\"]([^'\"]+)['\"]\\s*\\)");
+    private static final Pattern TEMPLATE = Pattern.compile(
+            "\\btemplateUrl\\s*:\\s*['\"]([^'\"]+)['\"]");
     private final Map<String, Facts> facts = new HashMap<>();
     private record Facts(
             String path, String name, String qualifiedName, String packageName, String language,
@@ -42,18 +44,19 @@ final class SemanticBatchPlanner {
             var imports = new ArrayList<String>();
             var matcher = IMPORT.matcher(text);
             while (matcher.find() && imports.size() < 256) imports.add(matcher.group(1));
-            var moduleImports = new ArrayList<String>();
-            if (language.equals("javascript")) {
-                var moduleMatcher = MODULE_IMPORT.matcher(text);
-                while (moduleMatcher.find() && moduleImports.size() < 256)
-                    moduleImports.add(moduleMatcher.group(1));
-                var requireMatcher = REQUIRE_IMPORT.matcher(text);
-                while (requireMatcher.find() && moduleImports.size() < 256)
-                    moduleImports.add(requireMatcher.group(1));
-            }
+            var moduleImports = language.equals("javascript") ? moduleImports(text) : List.<String>of();
             facts.put(path, new Facts(path, name, packageName.isEmpty() ? "" : packageName + "." + name,
                     packageName, language, List.copyOf(imports), List.copyOf(moduleImports)));
         }
+    }
+
+    static List<String> moduleImports(String text) {
+        var imports = new ArrayList<String>();
+        for (Pattern pattern : List.of(MODULE_IMPORT, REQUIRE_IMPORT, TEMPLATE)) {
+            var matcher = pattern.matcher(text);
+            while (matcher.find() && imports.size() < 256) imports.add(matcher.group(1));
+        }
+        return imports;
     }
 
     String relationship(String left, String right) {

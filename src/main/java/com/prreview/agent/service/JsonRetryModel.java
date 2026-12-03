@@ -6,7 +6,7 @@ import com.prreview.domain.port.ReviewModel;
 import java.util.*;
 
 /** One bounded retry for malformed JSON; never repairs or invents code findings. */
-final class JsonRetryModel implements ReviewModel {
+final class JsonRetryModel implements ReviewModel.Delegating {
     private static final String RETRY_INSTRUCTION =
             "\nThe previous response was not a valid JSON object. Return only valid JSON matching the schema. Close every array and object, and escape quotes inside strings. No markdown or extra text.";
     private final ReviewModel delegate;
@@ -16,6 +16,7 @@ final class JsonRetryModel implements ReviewModel {
         this.delegate = delegate; this.role = role; this.retries = retries;
     }
     @Override public String name() { return delegate.name(); }
+    @Override public ReviewModel delegate() { return delegate; }
     @Override public InputBudget inputBudget(String system, String input, Map<String, Object> schema)
             throws Exception {
         return delegate.inputBudget(system + RETRY_INSTRUCTION, input, schema);

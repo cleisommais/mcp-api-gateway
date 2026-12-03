@@ -18,6 +18,55 @@ import java.util.List;
 import java.util.concurrent.atomic.AtomicReference;
 
 public class OllamaModelClientTest {
+    @Test
+    void tokenBudgetDoesNotUndercountMeasuredDenseSource() throws Exception {
+        var digest = new AtomicReference<>("a0b38d0b19f7c5dd3589e5e6598edfed41c81969d73f9e4774011c1328e9dad8");
+        server = HttpServer.create(new InetSocketAddress("127.0.0.1", 0), 0);
+        server.createContext("/", exchange -> {
+            Object value = switch (exchange.getRequestURI().getPath()) {
+                case "/api/version" -> Map.of("version", "0.40.16");
+                case "/api/show" -> Map.of("details", Map.of(), "capabilities", List.of("thinking"),
+                        "model_info", Map.of("general.architecture", "gpt-oss", "tokenizer.ggml.pre", "gpt-4o"));
+                case "/api/tags" -> Map.of("models", List.of(Map.of("name", "gpt-oss:20b", "digest", digest.get())));
+                default -> throw new AssertionError("Unexpected provider endpoint");
+            };
+            byte[] bytes = Json.write(value).getBytes(StandardCharsets.UTF_8);
+            exchange.sendResponseHeaders(200, bytes.length);
+            try (var output = exchange.getResponseBody()) { output.write(bytes); }
+        });
+        server.start();
+        var client = new OllamaModelClient(URI.create("http://127.0.0.1:" + server.getAddress().getPort() + "/"),
+                "gpt-oss:20b", 32768, Duration.ofSeconds(2), "low", 128).schemaInPrompt(false);
+        client.metadata();
+        var lines = new java.util.ArrayList<String>();
+        for (int i = 0; i < 400; i++) lines.add("    a" + i + "[b" + i + "] = c" + i + "(d" + i + ");");
+        var budget = client.inputBudget("You are a Java reviewer.", String.join("\n", lines), ReviewEngine.SCHEMA);
+        assertTrue(budget.requestBytes() >= 4881,
+                "The provider measured 4,881 prompt tokens for this input");
+        assertTrue(budget.requestBytes() < budget.transportBytes());
+        assertEquals(budget.requestBytes(), client.withOutputTokens(1024)
+                .inputBudget("You are a Java reviewer.", String.join("\n", lines), ReviewEngine.SCHEMA).requestBytes());
+        var samples = Map.of(
+                "export async function list(id: string) { return api.GET('/items/{id}', { params: { path: { id } } }); }", 110,
+                "class Service { int total(int[] values) { int sum = 0; for (int value : values) sum += value; return sum; } }", 113,
+                "SELECT id, created_at FROM appointments WHERE tenant_id = $1 AND created_at >= $2 ORDER BY created_at, id LIMIT 100;", 110,
+                "<form (submit)=\"save()\"><label for=\"name\">Service</label><input id=\"name\" [value]=\"name()\"><button>Save</button></form>", 116,
+                "{\"service\":{\"id\":\"a-42\",\"enabled\":true,\"limits\":[1,2,3],\"nested\":{\"note\":\"quoted \\\"value\\\"\"}}}", 112,
+                "{\"openapi\":\"3.1.0\",\"paths\":{\"/services/{id}\":{\"put\":{\"operationId\":\"updateService\",\"parameters\":[{\"name\":\"id\",\"in\":\"path\",\"required\":true,\"schema\":{\"type\":\"string\"}}],\"responses\":{\"200\":{\"description\":\"OK\"}}}}}}", 140,
+                "// Usu\u00e1rio: caf\u00e9; \u65e5\u672c\u8a9e; \ud83c\udf3f\nconst mensagem = \"ol\u00e1 \u4e16\u754c\";", 101);
+        for (var sample : samples.entrySet())
+            assertTrue(client.inputBudget("You are a Java reviewer.", sample.getKey(), ReviewEngine.SCHEMA)
+                    .requestBytes() >= sample.getValue(), "Provider token count: " + sample.getValue());
+        digest.set("f38aa0c53da5f8c49d08c43a99df24ff53167fe68e24664a7777288e7656fdfe");
+        client.metadata();
+        assertEquals(budget.requestBytes(),
+                client.inputBudget("You are a Java reviewer.", String.join("\n", lines), ReviewEngine.SCHEMA).requestBytes());
+        digest.set("unrecognized");
+        client.metadata();
+        var fallback = client.inputBudget("You are a Java reviewer.", String.join("\n", lines), ReviewEngine.SCHEMA);
+        assertTrue(fallback.requestBytes() >= fallback.transportBytes() + 1024);
+    }
+
     @Test void resolvesOnlyAdvertisedThinkingControlsAndValidatesTheNativeContext() throws Exception {
         var named=Map.<String,Object>of("thinking",Map.of("values",List.of("low","medium","high"),"default","medium"));
         assertEquals("low",OllamaModelClient.resolveThinking(false,named));
@@ -46,7 +95,8 @@ public class OllamaModelClientTest {
         model.generate("policy","data",ReviewEngine.SCHEMA);
         assertEquals("policy",Json.map(Json.list(captured.get().get("messages")).getFirst()).get("content"));
         assertEquals(ReviewEngine.SCHEMA,captured.get().get("format"));
-        assertEquals(Json.write(captured.get()).getBytes(StandardCharsets.UTF_8).length,budget.requestBytes());
+        assertEquals(Json.write(captured.get()).getBytes(StandardCharsets.UTF_8).length,budget.transportBytes());
+        assertTrue(budget.requestBytes() >= budget.transportBytes() + 1024);
     }
     private HttpServer server;
 
@@ -91,16 +141,16 @@ public class OllamaModelClientTest {
         var budget = model.inputBudget(system, input, ReviewEngine.SCHEMA);
         assertTrue(budget.fits());
         model.generate(system, input, ReviewEngine.SCHEMA);
-        assertEquals(Json.write(captured.get()).getBytes(StandardCharsets.UTF_8).length, budget.requestBytes());
+        assertEquals(Json.write(captured.get()).getBytes(StandardCharsets.UTF_8).length, budget.transportBytes());
         assertEquals(32768, budget.contextTokens());
         assertEquals(4096, budget.outputTokens());
         assertEquals(1024, budget.marginTokens());
-        assertTrue(budget.requestBytes() > input.getBytes(StandardCharsets.UTF_8).length
+        assertTrue(budget.transportBytes() > input.getBytes(StandardCharsets.UTF_8).length
                 + system.getBytes(StandardCharsets.UTF_8).length
                 + Json.write(ReviewEngine.SCHEMA).getBytes(StandardCharsets.UTF_8).length);
 
         captured.set(null);
-        String historicallyAllowed = "x".repeat(26_172);
+        String historicallyAllowed = "x".repeat(80_000);
         var over = model.inputBudget("i".repeat(4_339), historicallyAllowed, ReviewEngine.SCHEMA);
         assertFalse(over.fits());
         assertThrows(java.io.IOException.class,

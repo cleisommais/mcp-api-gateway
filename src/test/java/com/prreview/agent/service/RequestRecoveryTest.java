@@ -9,6 +9,33 @@ import org.junit.jupiter.api.Test;
 import static org.junit.jupiter.api.Assertions.*;
 
 class RequestRecoveryTest {
+    @Test void normalAdmissionDoesNotReserveRecoveryOutputAndRefusesOversizedRecovery() throws Exception {
+        var retries = new AtomicInteger();
+        ReviewModel first = new ReviewModel() {
+            public String name() { return "primary"; }
+            public InputBudget inputBudget(String s, String i, Map<String, Object> schema) {
+                return new InputBudget(32768, 8192, 1024, 22000);
+            }
+            public ModelGeneration generate(String s, String i, Map<String, Object> schema) throws Exception {
+                throw new IncompleteGeneration("output limit");
+            }
+        };
+        ReviewModel recovery = new ReviewModel() {
+            public String name() { return "recovery"; }
+            public InputBudget inputBudget(String s, String i, Map<String, Object> schema) {
+                return new InputBudget(32768, 12288, 1024, 22000);
+            }
+            public ModelGeneration generate(String s, String i, Map<String, Object> schema) {
+                retries.incrementAndGet();
+                return new ModelGeneration("{}", 0, 0, 0);
+            }
+        };
+        var wrapper = new GenerationRecoveryModel(first, recovery);
+        assertTrue(wrapper.inputBudget("s", "i", Map.of()).fits());
+        assertThrows(ReviewModel.RequestTooLarge.class, () -> wrapper.generate("s", "i", Map.of()));
+        assertEquals(0, retries.get());
+    }
+
     @Test void dynamicallyRefusedPatchIsResegmentedWithoutLosingAnyAddedLine() throws Exception {
         var lines = new HashSet<Integer>(); var calls = new AtomicInteger();
         ReviewModel model = new ReviewModel() {
@@ -39,7 +66,8 @@ class RequestRecoveryTest {
         var firstCalls=new AtomicInteger();var retryCalls=new AtomicInteger();
         ReviewModel first=model(firstCalls,512,true),recovery=model(retryCalls,8192,false);
         var wrapper=new GenerationRecoveryModel(first,recovery);
-        assertEquals(8192,wrapper.inputBudget("system","input",Map.of()).outputTokens());
+        assertEquals(512,wrapper.inputBudget("system","input",Map.of()).outputTokens());
+        assertEquals(8192,recovery.inputBudget("system","input",Map.of()).outputTokens());
         assertEquals("{}",wrapper.generate("system","input",Map.of()).content());
         assertEquals(1,firstCalls.get());assertEquals(1,retryCalls.get());
         var fails=new GenerationRecoveryModel(first,model(retryCalls,8192,true));

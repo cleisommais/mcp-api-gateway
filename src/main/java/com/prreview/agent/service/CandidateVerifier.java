@@ -14,7 +14,7 @@ import java.util.Set;
  * Candidate checking only: a verifier cannot add findings, choose tools or change repository
  * context.
  */
-public final class CandidateVerifier implements ReviewModel {
+public final class CandidateVerifier implements ReviewModel.Delegating {
     static final String PRIMARY_CLASSIFICATION_VERSION = "claim-classification-v1";
     static final String VERIFIER_PROMPT_VERSION = "candidate-verifier-v1";
     static final String VERIFICATION_CONTRACT_VERSION = "candidate-verification-v2";
@@ -173,6 +173,11 @@ context. Return an empty requests array when nothing more is needed.
         return primary.name();
     }
 
+    @Override
+    public ReviewModel delegate() {
+        return primary;
+    }
+
     static final String VERIFIER_SYSTEM = """
 Independently inspect the SAME pinned change at each candidate location. The candidate list
 contains file, line, evidenceSide, exact evidence, and a concise objective defect claim; it does not contain
@@ -323,6 +328,21 @@ other for other claims, or uncertain if unclear. Both classifications are requir
             try {
                 var rejected = new ArrayList<Map<String, Object>>();
                 partition(identified, selected, removed, baseSha, accepted, rejected, repairs, false);
+                var historicalIncomplete = new ArrayList<Map<String, Object>>();
+                for (var item : rejected) {
+                    var original = Json.map(item.get("finding"));
+                    if (historicalInputIncomplete(original)) {
+                        var entry = lifecycle.get(item.get("candidateId"));
+                        entry.put("status", "incomplete-historical-input");
+                        entry.put("detail", "Original claim or classification unavailable; " + item.get("detail"));
+                        historicalIncomplete.add(rejection(item));
+                    }
+                }
+                if (!historicalIncomplete.isEmpty()) {
+                    rejected.removeIf(item -> historicalInputIncomplete(Json.map(item.get("finding"))));
+                    record.put("incompleteCandidates", historicalIncomplete);
+                    incomplete = true;
+                }
                 if (!rejected.isEmpty()) {
                     // One structured retry scoped to the rejected candidates; accepted ones are kept as they are.
                     var retry = new LinkedHashMap<String, Object>();
@@ -380,9 +400,10 @@ other for other claims, or uncertain if unclear. Both classifications are requir
                 return () -> result;
             }
             if (accepted.candidates.isEmpty()) {
-                if (record.containsKey("unrecoveredCandidates")) {
+                if (record.containsKey("unrecoveredCandidates") || record.containsKey("incompleteCandidates")) {
                     record.put("status", "invalid-primary-withheld");
-                    record.put("failureDetail", record.get("primaryFailureDetail"));
+                    record.put("failureDetail", record.getOrDefault("primaryFailureDetail",
+                            "Historical candidate input is incomplete"));
                     var result = withheld(base, "Primary evidence validation failed; candidates withheld pending further analysis.",
                             "Changes reviewed; primary candidate evidence requires further analysis.", usage);
                     return () -> result;
@@ -412,8 +433,13 @@ other for other claims, or uncertain if unclear. Both classifications are requir
         var result = new ArrayList<Map<String, Object>>();
         for (int index = 0; index < findings.size(); index++) {
             Object finding = findings.get(index);
-            String id = java.util.HexFormat.of().formatHex(java.security.MessageDigest.getInstance("SHA-256")
-                    .digest((Json.write(canonical(Json.object(context))) + "\n" + index + "\n" + Json.write(canonical(finding))).getBytes(java.nio.charset.StandardCharsets.UTF_8)));
+            String replayId = finding instanceof Map<?, ?> map
+                    && map.get("candidateId") instanceof String text && !text.isBlank() ? text : null;
+            String id = replayId == null
+                    ? java.util.HexFormat.of().formatHex(java.security.MessageDigest.getInstance("SHA-256")
+                            .digest((Json.write(canonical(Json.object(context))) + "\n" + index + "\n"
+                                    + Json.write(canonical(finding))).getBytes(java.nio.charset.StandardCharsets.UTF_8)))
+                    : replayId;
             var entry = new LinkedHashMap<String, Object>();
             entry.put("candidateId", id); entry.put("status", "unresolved"); entry.put("original", finding);
             lifecycle.putIfAbsent(id, entry);
@@ -557,10 +583,27 @@ other for other claims, or uncertain if unclear. Both classifications are requir
                 Object rawType = candidate.remove("claimType"), rawNature = candidate.remove("claimNature");
                 type = rawType instanceof String text ? text : "";
                 nature = rawNature instanceof String text ? text : "";
+                candidate.remove("originalCandidate");
+                candidate.remove("provenance");
+                candidate.remove("sourceCoordinates");
+                candidate.remove("repository");
+                candidate.remove("headSha");
+                candidate.remove("batchProvenance");
+                candidate.remove("segmentProvenance");
+                candidate.remove("structuralValidation");
+                candidate.remove("outcome");
+                candidate.remove("replayUnmatchedReason");
+                String rawEvidence = candidate.containsKey("evidence") ? Json.text(candidate, "evidence") : null;
+                String originalEvidence =
+                        candidate.remove("originalEvidence") instanceof String text ? text : rawEvidence;
                 Map<String, Object> repair = null;
                 try {
                     var validated = ReviewEngine.validateFinding(candidate, selected, removed, baseSha);
                     candidate.put("evidenceSide", validated.evidenceSide());
+                    candidate.put("evidence", validated.evidence());
+                    if (originalEvidence != null
+                            && !originalEvidence.strip().equals(validated.evidence().strip()))
+                        candidate.put("originalEvidence", originalEvidence);
                     if ("base".equals(validated.evidenceSide())) candidate.put("baseSha", baseSha);
                 } catch (IllegalArgumentException invalid) {
                     if ("base".equals(candidate.get("evidenceSide"))) throw invalid;
@@ -649,6 +692,8 @@ An omitted candidate remains unresolved and will be preserved by the application
         var claimTypes = accepted.types;
         var claimNatures = accepted.natures;
         var blindCandidates = candidates.stream().map(CandidateVerifier::blindCandidate).toList();
+        for (Object candidate : candidates)
+            Json.map(candidate).remove("originalEvidence");
         try {
             CandidateContext.InputFits requestFits = input -> {
                 var budget = verifier.inputBudget(VERIFIER_SYSTEM, input, SCHEMA);
@@ -658,21 +703,38 @@ An omitted candidate remains unresolved and will be preserved by the application
             // Lookups that informed discovery are re-executed against the pinned head for the verifier.
             boolean handingOff = !handoff.isEmpty() && contextReader != null;
             String verificationInput;
-            if (contextReader == null)
-                verificationInput = Json.write(Map.of("change", Json.object(context), "candidates", blindCandidates));
-            else if (!investigating && !handingOff)
-                verificationInput = contextReader.input(context, blindCandidates, inputBytes, candidates, requestFits);
-            else {
-                // Optional same-file context must leave room for lookups of callers, definitions and contracts.
-                String padding = " ".repeat(INVESTIGATION_RESERVE);
-                String reserved;
-                try {
-                    reserved = contextReader.input(context, blindCandidates, inputBytes - INVESTIGATION_RESERVE,
-                            candidates, input -> requestFits.test(input + padding));
-                } catch (CandidateContext.ContextBudgetExceeded tight) {
-                    reserved = contextReader.input(context, blindCandidates, inputBytes, candidates, requestFits);
+            try {
+                verificationInput = verificationInput(context, blindCandidates, candidates,
+                        requestFits, investigating, handingOff);
+            } catch (CandidateContext.ContextBudgetExceeded tooLarge) {
+                var change = Json.object(context);
+                var files = new ArrayList<Object>();
+                for (Object value : Json.list(change.get("files")))
+                    files.add(new LinkedHashMap<>(Json.map(value)));
+                change.put("files", files);
+                var omissions = new ArrayList<Map<String, Object>>();
+                record.put("primaryContextOmissions", omissions);
+                String replanned = null;
+                for (String field : List.of("baseContent", "headContent", "dependencies")) {
+                    boolean removed = false;
+                    for (Object value : files) {
+                        var file = Json.map(value);
+                        if (file.remove(field) != null) {
+                            omissions.add(Map.of("file", Json.text(file, "path"), "field", field));
+                            removed = true;
+                        }
+                    }
+                    if (!removed) continue;
+                    try {
+                        replanned = verificationInput(Json.write(change), blindCandidates, candidates,
+                                requestFits, investigating, handingOff);
+                        break;
+                    } catch (CandidateContext.ContextBudgetExceeded stillTooLarge) {
+                        tooLarge = stillTooLarge;
+                    }
                 }
-                verificationInput = reserved;
+                if (replanned == null) throw tooLarge;
+                verificationInput = replanned;
             }
             if (contextReader != null)
                 record.put("contextUnavailableCandidates", contextReader.unavailableCandidateIndices());
@@ -880,6 +942,25 @@ An omitted candidate remains unresolved and will be preserved by the application
             record.putIfAbsent("failureDetail", "Verifier response or pinned context could not be validated.");
             return withheld(output, "Candidate verification incomplete; findings withheld pending further analysis.",
                     "Changes reviewed; candidate verification remains incomplete.", usage);
+        }
+    }
+
+    private String verificationInput(String context, List<?> blindCandidates, List<?> candidates,
+            CandidateContext.InputFits requestFits, boolean investigating, boolean handingOff) throws Exception {
+        if (contextReader == null) {
+            String input = Json.write(Map.of("change", Json.object(context), "candidates", blindCandidates));
+            if (input.getBytes(java.nio.charset.StandardCharsets.UTF_8).length > inputBytes || !requestFits.test(input))
+                throw new CandidateContext.ContextBudgetExceeded();
+            return input;
+        }
+        if (!investigating && !handingOff)
+            return contextReader.input(context, blindCandidates, inputBytes, candidates, requestFits);
+        String padding = " ".repeat(INVESTIGATION_RESERVE);
+        try {
+            return contextReader.input(context, blindCandidates, inputBytes - INVESTIGATION_RESERVE,
+                    candidates, input -> requestFits.test(input + padding));
+        } catch (CandidateContext.ContextBudgetExceeded tight) {
+            return contextReader.input(context, blindCandidates, inputBytes, candidates, requestFits);
         }
     }
 
@@ -1122,7 +1203,8 @@ If you cannot establish a verdict with such evidence, return uncertain.
     private static Map<String, Object> blindCandidate(Object value) {
         var finding = Json.map(value);
         var blind = new LinkedHashMap<String, Object>();
-        for (String field : List.of("file", "line", "evidence", "claim", "evidenceSide", "baseSha"))
+        for (String field : List.of("file", "line", "evidence", "originalEvidence", "claim",
+                "evidenceSide", "baseSha"))
             if (finding.containsKey(field)) blind.put(field, finding.get(field));
         return blind;
     }
@@ -1131,11 +1213,37 @@ If you cannot establish a verdict with such evidence, return uncertain.
         return publicationGate.equals("recall");
     }
 
+    private static boolean historicalInputIncomplete(Map<String, Object> candidate) {
+        if (!(candidate.get("originalCandidate") instanceof Map<?, ?>)) return false;
+        Object claim = candidate.get("claim");
+        return !(claim instanceof String text) || text.isBlank()
+                || !(candidate.get("claimType") instanceof String type) || !CLAIM_TYPES.contains(type)
+                || !(candidate.get("claimNature") instanceof String nature) || !CLAIM_NATURES.contains(nature);
+    }
+
     static final Set<String> TERMINAL_BATCHES =
             Set.of("supported", "resolved", "published-unverified", "published-unanchored",
                     "no-candidates; verifier not called");
 
     void annotate(Map<String, Object> report) throws Exception {
+        for (var outstanding : primary.outstandingCandidates()) {
+            String id = Json.text(outstanding, "candidateId");
+            if (id.isBlank()) throw new IllegalStateException("Outstanding candidate has no identity");
+            if (lifecycle.containsKey(id))
+                throw new IllegalStateException("Outstanding candidate identity already accounted for: " + id);
+            var entry = new LinkedHashMap<String, Object>();
+            entry.put("candidateId", id);
+            entry.put("status", historicalInputIncomplete(outstanding)
+                    ? "incomplete-historical-input"
+                    : "evidence-mismatch".equals(outstanding.get("replayUnmatchedReason"))
+                            ? "invalid-primary-evidence" : "unmatched-context");
+            entry.put("original", outstanding);
+            entry.put("detail", "Candidate could not be associated with supplied changed-code evidence"
+                    + ("evidence-mismatch".equals(outstanding.get("replayUnmatchedReason"))
+                            ? "; recorded evidence differs from the changed line" : ""));
+            lifecycle.put(id, entry);
+            incomplete = true;
+        }
         report.put("candidateLifecycle", List.copyOf(lifecycle.values()));
         var outcomes = new LinkedHashMap<String, Integer>();
         for (var entry : lifecycle.values()) {

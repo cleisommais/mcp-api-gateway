@@ -104,6 +104,7 @@ services:
       <<: [*database, *github, *mcp]
       MODEL_PROVIDER: ${MODEL_PROVIDER:-ollama}
       REVIEW_MODE: ${REVIEW_MODE:-single}
+      REVIEW_EXECUTION_MODE: ${REVIEW_EXECUTION_MODE:-phase-separated}
       REVIEW_PROMPT_PROFILE: ${REVIEW_PROMPT_PROFILE:-original}
       OLLAMA_BASE_URL: http://ollama:11434
       OLLAMA_MODEL: ${OLLAMA_MODEL:-gpt-oss:20b}

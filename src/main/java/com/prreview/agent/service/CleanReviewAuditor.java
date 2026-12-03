@@ -10,7 +10,7 @@ import java.util.List;
 import java.util.Map;
 
 /** Adds a second pass for zero-candidate executable changes. */
-final class CleanReviewAuditor implements ReviewModel {
+final class CleanReviewAuditor implements ReviewModel.Delegating {
     static final String VERSION = "clean-review-audit-v4";
     private static final String INSTRUCTION =
             """
@@ -46,12 +46,13 @@ Use the original exact addedLines mapping for every finding and follow the same 
     }
 
     @Override
+    public ReviewModel delegate() {
+        return delegate;
+    }
+
+    @Override
     public InputBudget inputBudget(String system, String context, Map<String, Object> schema) throws Exception {
-        var budget = delegate.inputBudget(system, context, schema);
-        if (onlyLowRiskFiles(context)) return budget;
-        budget = ReviewModel.restrictive(budget, auditModel.inputBudget(system + INSTRUCTION, context, schema));
-        if (retryModel != null) budget = ReviewModel.restrictive(budget, retryModel.inputBudget(system + INSTRUCTION, context, schema));
-        return budget;
+        return delegate.inputBudget(system, context, schema);
     }
 
     @Override
@@ -78,13 +79,12 @@ Use the original exact addedLines mapping for every finding and follow the same 
         // Exceptions deliberately propagate: an uncompleted audit cannot produce a clean review.
         ModelGeneration second;
         try {
-            second = (reducedAfterIncomplete ? retryModel : auditModel)
-                    .generate(system + INSTRUCTION, context, schema);
+            second = generateAudit(reducedAfterIncomplete ? retryModel : auditModel, system, context, schema);
         } catch (OllamaModelClient.IncompleteGeneration incomplete) {
             if (retryModel == null || reducedAfterIncomplete) throw incomplete;
             reducedAfterIncomplete = true;
             audit.put("retry", "lower-thinking-after-output-limit");
-            second = retryModel.generate(system + INSTRUCTION, context, schema);
+            second = generateAudit(retryModel, system, context, schema);
         }
         ReviewEngine.validateRoot(Json.object(second.content()));
         audit.put("status", "completed");
@@ -94,6 +94,13 @@ Use the original exact addedLines mapping for every finding and follow the same 
                 first.durationMillis() + second.durationMillis(),
                 first.promptTokens() + second.promptTokens(),
                 first.outputTokens() + second.outputTokens());
+    }
+
+    private ModelGeneration generateAudit(ReviewModel audit, String system, String context,
+            Map<String, Object> schema) throws Exception {
+        var budget = audit.inputBudget(system + INSTRUCTION, context, schema);
+        if (budget != null && !budget.fits()) throw new ReviewModel.RequestTooLarge();
+        return audit.generate(system + INSTRUCTION, context, schema);
     }
 
     void annotate(Map<String, Object> report) {

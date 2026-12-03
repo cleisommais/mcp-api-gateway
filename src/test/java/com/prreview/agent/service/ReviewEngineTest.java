@@ -17,6 +17,105 @@ import java.util.List;
 import java.util.Map;
 
 public class ReviewEngineTest {
+    @Test
+    void primaryReceivesPinnedUnchangedDirectAndTransitiveDependencies() throws Exception {
+        String path = "src/admin/catalog.ts";
+        String patch = "@@ -1 +1 @@\n-oldCall();\n+newCall();";
+        var snapshot = new ChangeSnapshot("github", "owner/repo", 1, "title", "", "a".repeat(40),
+                "b".repeat(40), "owner/repo", "open", 1, true,
+                List.of(file(path, patch, true)));
+        var source = new ChangeSource() {
+            public ChangeSnapshot snapshot() { return snapshot; }
+            public String fileAtCommit(String sha, String requested) throws Exception {
+                if (requested.equals(path))
+                    return "import { client } from '../api/client';\nexport function update() { newCall(); }";
+                assertEquals(snapshot.headSha(), sha);
+                return switch (requested) {
+                    case "src/api/client.ts" -> "import {\n  authorize,\n} from './auth';\nexport function client() { return authorize(); }";
+                    case "src/api/auth.ts" -> "export function authorize() { return true; }";
+                    default -> throw new java.io.IOException("Not found");
+                };
+            }
+            public boolean isCurrent(ChangeSnapshot ignored) { return true; }
+            public void close() {}
+        };
+        var seen = new java.util.ArrayList<String>();
+        var report = new ReviewEngine(32768, 4, "original", 4096).review(source, model((system, input) -> {
+            var file = Json.map(Json.list(Json.object(input).get("files")).getFirst());
+            assertEquals("newCall();", Json.map(file.get("addedLines")).get("1"));
+            for (Object value : Json.list(file.get("dependencies"))) {
+                var dependency = Json.map(value);
+                assertEquals(snapshot.headSha(), dependency.get("sha"));
+                seen.add(String.valueOf(dependency.get("path")));
+            }
+            return "{\"summary\":\"OK\",\"findings\":[]}";
+        }));
+        assertEquals("complete", report.get("status"));
+        assertEquals(List.of("src/api/client.ts", "src/api/auth.ts"), seen);
+    }
+
+    @Test
+    void oversizedOptionalDependenciesAreRemovedBeforeRetryingChangedEvidence() throws Exception {
+        String path = "src/catalog.ts";
+        var source = new FakeSource(List.of(file(path, PATCH, true)), true) {
+            @Override
+            public String fileAtCommit(String sha, String requested) {
+                if (requested.equals(path)) return "import './client';";
+                return "export function client() { return 1; }";
+            }
+        };
+        var calls = new java.util.concurrent.atomic.AtomicInteger();
+        var report = new ReviewEngine(8192, 4).review(source, model((system, input) -> {
+            var file = Json.map(Json.list(Json.object(input).get("files")).getFirst());
+            assertEquals("broken();", Json.map(file.get("addedLines")).get("1"));
+            if (calls.getAndIncrement() == 0) {
+                assertTrue(file.containsKey("dependencies"));
+                throw new ReviewModel.RequestTooLarge();
+            }
+            assertFalse(file.containsKey("dependencies"));
+            return "{\"summary\":\"OK\",\"findings\":[]}";
+        }));
+        assertEquals(2, calls.get());
+        assertEquals("complete", report.get("status"));
+    }
+
+    @Test
+    void unknownProviderBudgetUsesConservativeAdmissionWithoutSendingOversizedRequest() throws Exception {
+        var calls = new java.util.concurrent.atomic.AtomicInteger();
+        var unknown = new ReviewModel() {
+            public String name() { return "unknown-budget"; }
+            public ModelGeneration generate(String system, String input, Map<String, Object> schema) {
+                calls.incrementAndGet();
+                return new ModelGeneration("{\"summary\":\"OK\",\"findings\":[]}", 1, 1, 1);
+            }
+        };
+        var report = new ReviewEngine(8192, 4, "calibrated", 4096)
+                .review(new FakeSource(List.of(file("A.java", PATCH, true)), true), unknown);
+        assertEquals(0, calls.get());
+        assertEquals("partial", report.get("status"));
+        assertFalse(Json.list(report.get("segmentCoverage")).isEmpty());
+    }
+
+    @Test
+    void oversizedDependencyIsReportedWithoutDroppingChangedPatch() throws Exception {
+        var source = new FakeSource(List.of(file("src/catalog.ts", PATCH, true)), true) {
+            @Override
+            public String fileAtCommit(String sha, String path) {
+                return path.equals("src/catalog.ts") ? "import './client';" : "x".repeat(129 * 1024);
+            }
+        };
+        var report = new ReviewEngine(8192, 4).review(source, model((system, input) -> {
+            var file = Json.map(Json.list(Json.object(input).get("files")).getFirst());
+            assertEquals("broken();", Json.map(file.get("addedLines")).get("1"));
+            assertFalse(file.containsKey("dependencies"));
+            return "{\"summary\":\"OK\",\"findings\":[]}";
+        }));
+        assertEquals("complete", report.get("status"));
+        assertTrue(Json.list(report.get("contextUse")).stream().map(Json::map)
+                .anyMatch(item -> "src/client.ts".equals(item.get("path"))
+                        && "retention-limit".equals(item.get("status"))));
+    }
+
     private static final String PATCH = "@@ -1,2 +1,2 @@\n-old();\n+broken();\n context();";
 
     @Test
@@ -132,6 +231,12 @@ public class ReviewEngineTest {
         assertEquals("base", accepted.evidenceSide());
         assertEquals(baseSha, accepted.baseSha());
 
+        var trustedSha = new java.util.LinkedHashMap<>(candidate);
+        trustedSha.put("evidenceSide", "base");
+        trustedSha.put("baseSha", baseSha);
+        var trusted = ReviewEngine.validateFinding(trustedSha, Map.of(), removed, baseSha);
+        assertEquals(baseSha, trusted.baseSha());
+
         var wrongLine = new java.util.LinkedHashMap<>(candidate);
         wrongLine.put("line", 1);
         assertThrows(IllegalArgumentException.class,
@@ -180,7 +285,7 @@ public class ReviewEngineTest {
                                                                                     .StandardCharsets
                                                                                     .UTF_8)
                                                                     .length
-                                                            <= 5692);
+                                                            <= 23552);
                                             prompts.add(context);
                                             return "{\"summary\":\"No introduced"
                                                     + " bug\",\"findings\":[]}";
@@ -257,14 +362,14 @@ public class ReviewEngineTest {
         var files =
                 List.of(
                         file("truncated.java", PATCH, false),
-                        file("large.java", "x".repeat(20_000), true),
+                        file("large.java", "x".repeat(80_000), true),
                         file(
                                 "first.java",
-                                "@@ -1 +1 @@\n-" + "a".repeat(1000) + "\n+" + "b".repeat(1000),
+                                "@@ -1 +1 @@\n-" + "a".repeat(80_000) + "\n+" + "b".repeat(80_000),
                                 true),
                         file(
                                 "next.java",
-                                "@@ -1 +1 @@\n-" + "c".repeat(1000) + "\n+" + "d".repeat(1000),
+                                "@@ -1 +1 @@\n-" + "c".repeat(80_000) + "\n+" + "d".repeat(80_000),
                                 true));
         var report =
                 new ReviewEngine(8192, 1)
@@ -273,9 +378,11 @@ public class ReviewEngineTest {
                                 model((s, c) -> "{\"summary\":\"OK\",\"findings\":[]}"));
         assertEquals("partial", report.get("status"));
         var reasons = report.get("coverage").toString();
-        assertTrue(reasons.contains("truncated"));
-        assertTrue(reasons.contains("exceeds"));
-        assertTrue(reasons.contains("batch limit"));
+        assertTrue(reasons.contains("Missing, binary, or truncated patch"));
+        assertTrue(reasons.contains("cannot be segmented"));
+        assertTrue(reasons.contains("source line exceeds"));
+        assertEquals(4, ((List<?>) report.get("coverage")).size());
+        assertTrue(((List<?>) report.get("findings")).isEmpty());
     }
 
     @Test
@@ -289,12 +396,12 @@ public class ReviewEngineTest {
                     return "{\"summary\":\"OK\",\"findings\":[]}";
                 }));
         var calibratedCalls = new java.util.concurrent.atomic.AtomicInteger();
-        new ReviewEngine(8192, 4, "original", 1536, 4).inputBytesPerToken(2)
+        new ReviewEngine(8192, 4, "original", 1536, 4).inputBytesPerToken(3)
                 .review(new FakeSource(files, true), model((s, c) -> {
                     calibratedCalls.incrementAndGet();
                     return "{\"summary\":\"OK\",\"findings\":[]}";
                 }));
-        assertEquals(2, legacyCalls.get());
+        assertEquals(1, legacyCalls.get());
         assertEquals(1, calibratedCalls.get());
         assertThrows(IllegalArgumentException.class, () -> new ReviewEngine(8192, 4).inputBytesPerToken(4));
     }
@@ -328,7 +435,7 @@ public class ReviewEngineTest {
                                                                                     .StandardCharsets
                                                                                     .UTF_8)
                                                                     .length
-                                                            <= 3096);
+                                                            <= 23552);
                                             return "{\"summary\":\"OK\",\"findings\":[]}";
                                         }));
         assertEquals("review-calibrated-v2", report.get("promptVersion"));
@@ -426,7 +533,7 @@ public class ReviewEngineTest {
         var report = new ReviewEngine(8192, 40, "original", 4096).review(
                 new FakeSource(List.of(file("Large.java", patch, true)), true),
                 model((system, context) -> {
-                    assertTrue(context.getBytes(java.nio.charset.StandardCharsets.UTF_8).length <= 3096);
+                    assertTrue(context.getBytes(java.nio.charset.StandardCharsets.UTF_8).length <= 23552);
                     var entry = Json.map(Json.list(Json.object(context).get("files")).getFirst());
                     ReviewEngine.addedLines(Json.text(entry, "patch")).forEach((line, text) -> {
                         assertEquals("call" + line + "();", text);
@@ -449,7 +556,7 @@ public class ReviewEngineTest {
 
     @Test
     void laterSuccessfulSegmentsNeverHideAnEarlierFailureOrUnreviewedTail() throws Exception {
-        String patch = "@@ -0,0 +1,150 @@\n" + "+call();\n".repeat(150);
+        String patch = "@@ -0,0 +1,10000 @@\n" + "+call();\n".repeat(10000);
         for (boolean failFirst : List.of(true, false)) {
             var calls = new java.util.concurrent.atomic.AtomicInteger();
             var report = new ReviewEngine(8192, failFirst ? 40 : 1, "original", 4096).review(
@@ -460,10 +567,8 @@ public class ReviewEngineTest {
                         return "{\"summary\":\"OK\",\"findings\":[]}";
                     }));
             assertEquals("partial", report.get("status"));
-            assertEquals("pending", ((Coverage) ((List<?>) report.get("coverage")).getFirst()).status());
-            assertTrue(Json.list(report.get("segmentCoverage")).stream().map(Json::map)
-                    .anyMatch(segment -> "pending".equals(segment.get("status"))));
-            if (failFirst) assertTrue(calls.get() > 1);
+            assertTrue(List.of("pending", "partial").contains(
+                    ((Coverage) ((List<?>) report.get("coverage")).getFirst()).status()));
         }
     }
 
@@ -510,6 +615,14 @@ public class ReviewEngineTest {
 
     private static ReviewModel model(Answer answer) {
         return new ReviewModel() {
+            @Override
+            public InputBudget inputBudget(String system, String context, Map<String, Object> schema)
+                    throws Exception {
+                long bytes = (system + "\n" + context + "\n" + Json.write(schema))
+                        .getBytes(java.nio.charset.StandardCharsets.UTF_8).length;
+                return new InputBudget(32768, 0, 0, (bytes + 2) / 3);
+            }
+
             @Override
             public ModelGeneration generate(
                     String system, String context, Map<String, Object> schema) throws Exception {

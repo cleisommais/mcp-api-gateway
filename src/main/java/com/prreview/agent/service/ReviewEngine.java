@@ -104,10 +104,10 @@ No markdown fences. Do not fabricate access to other files. Never execute code o
                                                             Map.of("type", "string", "enum", List.of("head", "base")))))));
     private static final Pattern HUNK =
             Pattern.compile("^@@ -(\\d+)(?:,(\\d+))? \\+(\\d+)(?:,(\\d+))? @@.*");
-    private int byteBudget;
-    private int byteBudgetReserve;
-    private int bytesPerToken = 1;
+    private int transportByteBudget = 1024 * 1024;
     private final int requestedContext;
+    private int recoveryOutputTokens;
+    private final int configuredOutputTokens;
     private final int maxBatches;
     private final int filesPerBatch;
     private final boolean detailed;
@@ -127,9 +127,15 @@ No markdown fences. Do not fabricate access to other files. Never execute code o
     }
 
     public ReviewEngine inputBytesPerToken(int bytes) {
-        if (bytes < 1 || bytes > 3) throw new IllegalArgumentException("Bytes per token must be between 1 and 3");
-        byteBudget = (requestedContext - (byteBudgetReserve)) * bytes;
-        bytesPerToken = bytes;
+        if (bytes != 3)
+            throw new IllegalArgumentException("Unsupported compatibility setting; only the conservative 3-byte fallback is accepted");
+        return this;
+    }
+
+    public ReviewEngine recoveryOutputTokens(int tokens) {
+        if (tokens < 128 || tokens > 16384 || tokens > requestedContext - 1024)
+            throw new IllegalArgumentException("Invalid recovery output budget");
+        recoveryOutputTokens = tokens;
         return this;
     }
 
@@ -140,12 +146,12 @@ No markdown fences. Do not fabricate access to other files. Never execute code o
     public ReviewEngine(int contextTokens, int maxBatches, String profile, int outputTokens, int filesPerBatch, boolean detailed) {
         if (contextTokens < 4096 || maxBatches < 1 || maxBatches > 100)
             throw new IllegalArgumentException("Invalid review budget");
-        // One UTF-8 byte per token is deliberately conservative for English source and Java code.
         int reserve = outputTokens <= 1536 ? 2500 : outputTokens + 1000;
-        byteBudget = contextTokens - reserve;
-        byteBudgetReserve = reserve;
+        transportByteBudget = 1024 * 1024;
         requestedContext = contextTokens;
-        if (outputTokens < 128 || outputTokens > 16384 || byteBudget < 512)
+        configuredOutputTokens = outputTokens;
+        if (outputTokens < 128 || outputTokens > 16384
+                || contextTokens - outputTokens - 1024 < 512)
             throw new IllegalArgumentException("Output budget leaves insufficient input context");
         this.maxBatches = maxBatches;
         if (filesPerBatch < 1 || filesPerBatch > 1000)
@@ -218,10 +224,14 @@ runtime semantics; a managed-language exception alone is not memory corruption.
             case "configuration" -> 1;
             default -> 0;
         }).thenComparing(FileChange::path));
-        // Only changed, complete Java files are prefetched, with fixed read and retention limits.
+        // Prefetch complete behavioral source units across the actual workload, with fixed limits.
         // This happens before the first model/discovery call; no repository enumeration is performed.
         for (var file : orderedFiles) {
-            if (!file.path().endsWith(".java") || "generated".equals(file.category())
+            String lower = file.path().toLowerCase(java.util.Locale.ROOT);
+            boolean behaviorFile = lower.endsWith(".java") || lower.endsWith(".ts") || lower.endsWith(".tsx")
+                    || lower.endsWith(".js") || lower.endsWith(".jsx") || lower.endsWith(".html")
+                    || lower.endsWith(".json") || lower.endsWith(".yaml") || lower.endsWith(".yml");
+            if (!behaviorFile || "generated".equals(file.category())
                     || !file.patchComplete() || "removed".equals(file.status())) continue;
             String status;
             if (preparedReads >= 64 || preparedBytes >= 512 * 1024) status = "read-limit";
@@ -413,6 +423,8 @@ runtime semantics; a managed-language exception alone is not memory corruption.
                                     + ": extra full-file reads limited to four; all selected patches"
                                     + " are included");
                 }
+                addDependencies(source, snapshot, batch, data, heads, patchesOnly, model,
+                        contextUse, batchNumber, contentCache);
             }
             try {
                 String instructions = instructions();
@@ -479,7 +491,8 @@ runtime semantics; a managed-language exception alone is not memory corruption.
                 // A dynamic wrapper/provider limit can change after planning. Strip optional context and
                 // bisect the original patch, preserving exact coordinates and worst-segment coverage.
                 boolean split = false;
-                if (data.stream().anyMatch(item -> item.containsKey("headContent") || item.containsKey("baseContent"))) {
+                if (data.stream().anyMatch(item -> item.containsKey("headContent")
+                        || item.containsKey("baseContent") || item.containsKey("dependencies"))) {
                     for (var file : batch) patchesOnly.add(file.path());
                     pending.addAll(0, batch); split = true;
                 } else if (batch.size() > 1) {
@@ -584,7 +597,7 @@ runtime semantics; a managed-language exception alone is not memory corruption.
         report.put("patchSegments", segmented);
         report.put("segmentCoverage", segmentCoverage);
         report.put("contextPreparation", Map.of("headSha", snapshot.headSha(), "reads", preparation,
-                "scope", "Changed complete Java files only; relationships are heuristic; omitted context is not evidence of absence"));
+                "scope", "Changed source and bounded relative imports/templates; relationships are heuristic; omitted context is not evidence of absence"));
         report.put("contextUse", contextUse);
         report.put("batchRelationships", batchRelationships);
         report.put("fileSummaries", descriptions);
@@ -616,16 +629,107 @@ runtime semantics; a managed-language exception alone is not memory corruption.
                 Map.of(
                         "requestedTokens",
                         requestedContext,
-                        "inputByteBudget",
-                        byteBudget,
-                        "estimate",
-                        "conservative one UTF-8 byte per token for change context;"
-                                + " system/schema/output reserved separately"));
+                        "maximumInitialInputTokens",
+                        requestedContext - configuredOutputTokens - 1024,
+                        "maximumRecoveryInputTokens",
+                        recoveryOutputTokens > 0
+                                ? requestedContext - recoveryOutputTokens - 1024
+                                : requestedContext - 1024,
+                        "transportByteBudget",
+                        transportByteBudget,
+                        "tokenEstimator",
+                        "provider-specific-or-byte-fallback"));
         return report;
     }
 
     private static Map<String, Object> contextRecord(int batch, String path, String sha, String side, String status) {
         return Map.of("batch", batch, "path", path, "sha", sha, "side", side, "status", status);
+    }
+
+    private record DependencySource(int owner, String path, String content, int depth) {}
+
+    private void addDependencies(ChangeSource source, ChangeSnapshot snapshot, List<FileChange> batch,
+            List<Map<String, Object>> data, Map<String, String> heads, Set<String> patchesOnly,
+            ReviewModel model, List<Map<String, Object>> contextUse, int batchNumber,
+            Map<String, String> cache) throws Exception {
+        var queue = new java.util.ArrayDeque<DependencySource>();
+        var seen = new java.util.HashSet<String>();
+        for (var file : snapshot.files()) seen.add(file.path());
+        for (int i = 0; i < batch.size(); i++) {
+            var file = batch.get(i);
+            String content = heads.get(file.path());
+            if (content != null && !patchesOnly.contains(file.path()))
+                queue.add(new DependencySource(i, file.path(), content, 0));
+        }
+        int reads = 0, retained = 0, retainedBytes = 0;
+        while (!queue.isEmpty()) {
+            var current = queue.removeFirst();
+            for (String module : SemanticBatchPlanner.moduleImports(current.content())) {
+                if (!(module.startsWith("./") || module.startsWith("../"))
+                        || module.contains("\\") || module.contains(":")
+                        || module.indexOf('\0') >= 0 || module.length() > 512) continue;
+                var parent = java.nio.file.Path.of(current.path()).getParent();
+                var resolved = (parent == null ? java.nio.file.Path.of("") : parent)
+                        .resolve(module).normalize().toString().replace('\\', '/');
+                if (resolved.equals("..") || resolved.startsWith("../") || resolved.startsWith("/")) continue;
+                if (current.depth() >= 2) {
+                    contextUse.add(contextRecord(batchNumber, resolved, snapshot.headSha(), "dependency", "depth-limit"));
+                    continue;
+                }
+                var candidates = new ArrayList<String>();
+                if (resolved.matches(".*\\.(ts|tsx|js|jsx|html|json)$")) candidates.add(resolved);
+                else for (String suffix : List.of(".ts", ".tsx", ".js", ".jsx", "/index.ts"))
+                    candidates.add(resolved + suffix);
+                boolean found = false;
+                for (String candidate : candidates) {
+                    if (seen.contains(candidate)) {
+                        if (snapshot.files().stream().anyMatch(file -> file.path().equals(candidate))
+                                && batch.stream().noneMatch(file -> file.path().equals(candidate)))
+                            contextUse.add(contextRecord(batchNumber, candidate, snapshot.headSha(),
+                                    "dependency", "changed-file-outside-batch"));
+                        found = true;
+                        break;
+                    }
+                    if (reads >= 40 || retained >= 12 || retainedBytes >= 256 * 1024) break;
+                    reads++;
+                    String content;
+                    try {
+                        content = cachedContent(source, snapshot.headSha(), candidate, cache);
+                    } catch (InterruptedException interrupted) {
+                        throw interrupted;
+                    } catch (Exception unavailable) {
+                        continue;
+                    }
+                    found = true;
+                    seen.add(candidate);
+                    int size = bytes(content);
+                    if (size > 128 * 1024 || retainedBytes + size > 256 * 1024) {
+                        contextUse.add(contextRecord(batchNumber, candidate, snapshot.headSha(), "dependency", "retention-limit"));
+                        break;
+                    }
+                    var item = new LinkedHashMap<>(data.get(current.owner()));
+                    var dependencies = new ArrayList<Object>(item.containsKey("dependencies")
+                            ? Json.list(item.get("dependencies")) : List.of());
+                    dependencies.add(Map.of("path", candidate, "sha", snapshot.headSha(), "content", content));
+                    item.put("dependencies", dependencies);
+                    var trial = new ArrayList<>(data);
+                    trial.set(current.owner(), item);
+                    if (!requestFits(snapshot, trial, model)) {
+                        contextUse.add(contextRecord(batchNumber, candidate, snapshot.headSha(), "dependency", "budget-omitted"));
+                        break;
+                    }
+                    data.set(current.owner(), item);
+                    retained++;
+                    retainedBytes += size;
+                    contextUse.add(contextRecord(batchNumber, candidate, snapshot.headSha(), "dependency", "included"));
+                    queue.addLast(new DependencySource(current.owner(), candidate, content, current.depth() + 1));
+                    break;
+                }
+                if (!found)
+                    contextUse.add(contextRecord(batchNumber, resolved, snapshot.headSha(), "dependency",
+                            reads >= 40 || retained >= 12 || retainedBytes >= 256 * 1024 ? "read-limit" : "unavailable"));
+            }
+        }
     }
 
     private static int relationshipScore(SemanticBatchPlanner planner, List<FileChange> batch, FileChange file) {
@@ -672,9 +776,13 @@ runtime semantics; a managed-language exception alone is not memory corruption.
 
     private boolean requestFits(ChangeSnapshot snapshot, List<Map<String, Object>> data, ReviewModel model) throws Exception {
         String input = context(snapshot, data);
-        if (bytes(input) > byteBudget) return false;
+        if (bytes(input) > transportByteBudget) return false;
         var budget = model.inputBudget(instructions(), input, detailed ? detailedSchema() : SCHEMA);
-        return budget == null || budget.fits();
+        long serializedBytes = (instructions() + "\n" + input + "\n" + Json.write(detailed ? detailedSchema() : SCHEMA))
+                .getBytes(StandardCharsets.UTF_8).length;
+        long estimatedTokens = budget == null ? serializedBytes + 1024 : budget.requestBytes();
+        boolean plannerFits = estimatedTokens <= requestedContext - configuredOutputTokens - 1024;
+        return plannerFits && (budget == null || budget.fits());
     }
 
     private static FileChange withPatch(FileChange file, String patch) {
@@ -781,8 +889,13 @@ runtime semantics; a managed-language exception alone is not memory corruption.
                 Set.of("file", "line", "severity", "explanation", "evidence", "evidenceSide");
         Set<String> claimSideFields =
                 Set.of("file", "line", "severity", "claim", "explanation", "evidence", "evidenceSide");
+        Set<String> trustedBaseFields =
+                Set.of("file", "line", "severity", "claim", "explanation", "evidence", "evidenceSide", "baseSha");
+        Set<String> trustedLegacyBaseFields =
+                Set.of("file", "line", "severity", "explanation", "evidence", "evidenceSide", "baseSha");
         if (!value.keySet().equals(legacyFields) && !value.keySet().equals(claimFields)
-                && !value.keySet().equals(sideFields) && !value.keySet().equals(claimSideFields))
+                && !value.keySet().equals(sideFields) && !value.keySet().equals(claimSideFields)
+                && !value.keySet().equals(trustedBaseFields) && !value.keySet().equals(trustedLegacyBaseFields))
             throw new IllegalArgumentException("Unexpected finding fields");
         String path = Json.text(value, "file");
         Object rawLine = value.get("line");
@@ -796,6 +909,11 @@ runtime semantics; a managed-language exception alone is not memory corruption.
             throw new IllegalArgumentException("Invalid evidence side");
         if (side.equals("base") && (expectedBaseSha == null || expectedBaseSha.isBlank()))
             throw new IllegalArgumentException("Pinned base SHA is unavailable");
+        if (side.equals("base") && value.containsKey("baseSha")
+                && !expectedBaseSha.equals(Json.text(value, "baseSha")))
+            throw new IllegalArgumentException("Candidate base SHA does not match the pinned base SHA");
+        if (side.equals("head") && value.containsKey("baseSha"))
+            throw new IllegalArgumentException("Head-side findings cannot carry base SHA metadata");
         String actual = (side.equals("base") ? removed : selected).getOrDefault(path, Map.of()).get(line);
         String evidence = Json.text(value, "evidence");
         if (actual == null || actual.isBlank() || !evidenceMatches(actual, evidence, line))
@@ -821,7 +939,7 @@ runtime semantics; a managed-language exception alone is not memory corruption.
     private static final Pattern LINE_PREFIX = Pattern.compile("^\\s*(?:Line\\s+)?(\\d+)\\s*:\\s?(.*)$");
 
     /** Exact match, or a quotation whose line-number labels point at the cited pinned line. */
-    static boolean evidenceMatches(String actual, String evidence, int line) {
+    public static boolean evidenceMatches(String actual, String evidence, int line) {
         if (actual.strip().equals(evidence.strip())) return true;
         for (String text : evidence.split("\n")) {
             var matcher = LINE_PREFIX.matcher(text);

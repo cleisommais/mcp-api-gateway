@@ -11,6 +11,35 @@ import java.util.concurrent.atomic.AtomicInteger;
 import org.junit.jupiter.api.Test;
 
 class CleanReviewAuditorTest {
+    @Test
+    void normalDiscoveryIsNotPreconstrainedByCleanAuditButAuditMustFit() throws Exception {
+        var auditCalls = new AtomicInteger();
+        ReviewModel primary = new ReviewModel() {
+            public String name() { return "primary"; }
+            public InputBudget inputBudget(String s, String i, Map<String, Object> schema) {
+                return new InputBudget(32768, 8192, 1024, 22000);
+            }
+            public ModelGeneration generate(String s, String i, Map<String, Object> schema) {
+                return new ModelGeneration("{\"summary\":\"clean\",\"findings\":[]}", 0, 0, 0);
+            }
+        };
+        ReviewModel audit = new ReviewModel() {
+            public String name() { return "audit"; }
+            public InputBudget inputBudget(String s, String i, Map<String, Object> schema) {
+                return new InputBudget(32768, 12288, 1024, 22000);
+            }
+            public ModelGeneration generate(String s, String i, Map<String, Object> schema) {
+                auditCalls.incrementAndGet();
+                return new ModelGeneration("{\"summary\":\"clean\",\"findings\":[]}", 0, 0, 0);
+            }
+        };
+        var auditor = new CleanReviewAuditor(primary, audit);
+        String context = context("src/Auth.java");
+        assertTrue(auditor.inputBudget("s", context, Map.of()).fits());
+        assertThrows(ReviewModel.RequestTooLarge.class, () -> auditor.generate("s", context, Map.of()));
+        assertEquals(0, auditCalls.get());
+    }
+
     private static ReviewModel model(String name, AtomicInteger calls) throws Exception {
         String output = Json.write(Map.of("summary", "No findings", "findings", List.of()));
         return new ReviewModel() {

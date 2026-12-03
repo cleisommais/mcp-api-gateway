@@ -17,6 +17,43 @@ import java.util.concurrent.atomic.AtomicInteger;
 
 public class ReviewServiceTest {
     @Test
+    void verifiedReviewAccountsForOutstandingFrozenCandidatesThroughServiceWrappers() throws Exception {
+        var server = HttpServer.create(new InetSocketAddress("127.0.0.1", 0), 0);
+        server.createContext("/", exchange -> {
+            Object response = switch (exchange.getRequestURI().getPath()) {
+                case "/api/version" -> Map.of("version", "synthetic");
+                case "/api/show" -> Map.of("details", Map.of(), "capabilities", List.of("thinking"));
+                case "/api/tags" -> Map.of("models", List.of());
+                default -> throw new AssertionError("Unexpected verifier call: " + exchange.getRequestURI());
+            };
+            byte[] bytes = Json.write(response).getBytes(java.nio.charset.StandardCharsets.UTF_8);
+            exchange.sendResponseHeaders(200, bytes.length);
+            try (var stream = exchange.getResponseBody()) { stream.write(bytes); }
+        });
+        server.start();
+        var model = new com.prreview.domain.port.ReviewModel() {
+            public String name() { return "frozen"; }
+            public List<Map<String, Object>> outstandingCandidates() {
+                return List.of(Map.of("candidateId", "unmatched-1", "file", "missing.java"));
+            }
+            public com.prreview.domain.model.ModelGeneration generate(String system, String input, Map<String, Object> schema) {
+                return new com.prreview.domain.model.ModelGeneration("{\"summary\":\"OK\",\"findings\":[]}", 0, 0, 0);
+            }
+        };
+        try (var session = new ReviewService(Map.of(
+                "OLLAMA_BASE_URL", "http://127.0.0.1:" + server.getAddress().getPort() + "/",
+                "REVIEW_MODE", "verified", "REVIEW_INVESTIGATION", "false"),
+                "github", "owner/repo", model)) {
+            var lifecycle = Json.list(session.review(source()).get("candidateLifecycle"));
+            assertEquals(1, lifecycle.size());
+            assertEquals("unmatched-1", Json.map(lifecycle.getFirst()).get("candidateId"));
+            assertEquals("unmatched-context", Json.map(lifecycle.getFirst()).get("status"));
+        } finally {
+            server.stop(0);
+        }
+    }
+
+    @Test
     void discoveryUsesTheSharedBudgetAndCannotHideAnUnfinishedSecondPass() throws Exception {
         var calls = new AtomicInteger();
         var server = HttpServer.create(new InetSocketAddress("127.0.0.1", 0), 0);

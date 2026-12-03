@@ -227,7 +227,9 @@ public final class OpenAiModelClient implements ReviewModel {
     }
 
     private InputBudget budget(String body) {
-        return new InputBudget(32768, outputTokens, 1024, body.getBytes(StandardCharsets.UTF_8).length);
+        long bytes = body.getBytes(StandardCharsets.UTF_8).length;
+        long estimatedTokens = bytes + 4096;
+        return new InputBudget(32768, outputTokens, 1024, estimatedTokens, bytes);
     }
 
     private Map<String, Object> requestPayload(String system, String context, Map<String, Object> schema) {

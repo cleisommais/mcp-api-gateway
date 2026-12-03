@@ -3,6 +3,8 @@ package com.prreview.agent.provider;
 import com.prreview.common.json.Json;
 import com.prreview.domain.model.ModelGeneration;
 import com.prreview.domain.port.ReviewModel;
+import com.knuddels.jtokkit.Encodings;
+import com.knuddels.jtokkit.api.EncodingType;
 
 import java.io.IOException;
 import java.net.URI;
@@ -38,7 +40,8 @@ public final class OllamaModelClient implements ReviewModel {
     private final Object requestedThinking;
     private final int outputTokens;
     private boolean schemaInPrompt = true;
-    private int bytesPerToken = 1;
+    private boolean validatedGptOssTokenizer;
+    private long fallbackTemplateBytes = 1024;
     private long deadlineNanos = Long.MAX_VALUE;
 
     public OllamaModelClient(URI base, String model, int context, Duration timeout) {
@@ -98,6 +101,17 @@ public final class OllamaModelClient implements ReviewModel {
                         .map(entry -> String.valueOf(entry.get("digest")))
                         .findFirst()
                         .orElse("unknown");
+        var modelInfo = Json.map(show.getOrDefault("model_info", Map.of()));
+        validatedGptOssTokenizer =
+                "0.40.16".equals(version.get("version"))
+                        && java.util.Set.of(
+                                "a0b38d0b19f7c5dd3589e5e6598edfed41c81969d73f9e4774011c1328e9dad8",
+                                "f38aa0c53da5f8c49d08c43a99df24ff53167fe68e24664a7777288e7656fdfe").contains(digest)
+                        && "gpt-oss".equals(modelInfo.get("general.architecture"))
+                        && "gpt-4o".equals(modelInfo.get("tokenizer.ggml.pre"));
+        if (show.get("template") instanceof String template)
+            fallbackTemplateBytes = Math.max(1024,
+                    template.getBytes(java.nio.charset.StandardCharsets.UTF_8).length);
         var metadata = new java.util.LinkedHashMap<String, Object>(Map.of(
                 "runtime",
                 version.get("version"),
@@ -122,6 +136,8 @@ public final class OllamaModelClient implements ReviewModel {
         metadata.put("thinkingRequested", requestedThinking);
         metadata.put("schemaInPrompt", schemaInPrompt);
         metadata.put("modelContextLimit", show.getOrDefault("model_info", Map.of()));
+        metadata.put("tokenEstimator", validatedGptOssTokenizer
+                ? "gpt-oss-o200k-pinned-v1" : "unsupported-model-byte-fallback");
         return metadata;
     }
 
@@ -156,7 +172,21 @@ public final class OllamaModelClient implements ReviewModel {
 
     private InputBudget budget(Map<String, Object> payload) throws Exception {
         long bytes = Json.write(payload).getBytes(java.nio.charset.StandardCharsets.UTF_8).length;
-        return new InputBudget(context, outputTokens, 1024, (bytes + bytesPerToken - 1) / bytesPerToken);
+        long estimatedTokens;
+        if (validatedGptOssTokenizer) {
+            var encoding = GptOssEncoding.ENCODING;
+            estimatedTokens = 512L + encoding.countTokensOrdinary(Json.write(payload.get("format")));
+            for (Object value : Json.list(payload.get("messages")))
+                estimatedTokens += encoding.countTokensOrdinary(Json.text(Json.map(value), "content"));
+        } else {
+            estimatedTokens = bytes + fallbackTemplateBytes;
+        }
+        return new InputBudget(context, outputTokens, 1024, estimatedTokens, bytes);
+    }
+
+    private static final class GptOssEncoding {
+        private static final com.knuddels.jtokkit.api.Encoding ENCODING =
+                Encodings.newLazyEncodingRegistry().getEncoding(EncodingType.O200K_BASE);
     }
 
     private Map<String, Object> chatPayload(String system, String input, Map<String, Object> schema)
@@ -173,18 +203,15 @@ public final class OllamaModelClient implements ReviewModel {
     }
 
     public OllamaModelClient withOutputTokens(int tokens) {
-        return new OllamaModelClient(base, model, context, timeout, thinking, tokens).schemaInPrompt(schemaInPrompt)
-                .bytesPerToken(bytesPerToken).deadline(deadlineNanos);
+        var copy = new OllamaModelClient(base, model, context, timeout, thinking, tokens)
+                .schemaInPrompt(schemaInPrompt).deadline(deadlineNanos);
+        copy.validatedGptOssTokenizer = validatedGptOssTokenizer;
+        copy.fallbackTemplateBytes = fallbackTemplateBytes;
+        return copy;
     }
 
     public OllamaModelClient schemaInPrompt(boolean enabled) { schemaInPrompt = enabled; return this; }
 
-    /** Measured requests carried at least 3.1 UTF-8 bytes per prompt token; 1 keeps the legacy one-byte-per-token bound. */
-    public OllamaModelClient bytesPerToken(int bytes) {
-        if (bytes < 1 || bytes > 3) throw new IllegalArgumentException("Bytes per token must be between 1 and 3");
-        bytesPerToken = bytes;
-        return this;
-    }
     public OllamaModelClient deadline(long nanos) { deadlineNanos = nanos; return this; }
 
     private static Long loadMillis(Map<String, Object> response) {

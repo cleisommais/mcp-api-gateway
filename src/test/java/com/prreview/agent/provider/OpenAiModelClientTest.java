@@ -96,7 +96,7 @@ public class OpenAiModelClientTest {
     void oversizedRequestIsRejectedBeforeExternalBudgetReservationOrNetwork() throws Exception {
         var client = model(URI.create("http://127.0.0.1:1/"), budget());
         var schema = Map.<String, Object>of("type", "object", "description", "x".repeat(1500));
-        String input = "x".repeat(26_172);
+        String input = "x".repeat(80_000);
         assertFalse(client.inputBudget("i".repeat(4339), input, schema).fits());
         var error = assertThrows(java.io.IOException.class,
                 () -> client.generate("i".repeat(4339), input, schema));

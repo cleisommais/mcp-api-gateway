@@ -239,7 +239,7 @@ class ReviewExecutionModeTest {
             if (verificationCalls.getAndIncrement() == 0) throw new java.io.IOException("first segment unavailable");
             return uncertain();
         }), 12000);
-        var report = new ReviewEngine(8192, 40, "original", 4096, 1)
+        var report = new ReviewEngine(16384, 40, "original", 4096, 1)
                 .review(source, snapshot, verifier, true);
         verifier.annotate(report);
         report = Json.object(Json.write(report));
