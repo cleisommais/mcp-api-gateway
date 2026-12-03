@@ -15,27 +15,80 @@ fi
 mkdir -p "$report_directory"
 java_runtime="$(docker run --rm "$image" java -version 2>&1)"
 maven_version="$(docker run --rm "$image" mvn -version 2>&1)"
-git_commit="$(git rev-parse HEAD)"
 started_at="$(date -u +%Y-%m-%dT%H:%M:%SZ)"
+capture_fingerprint() {
+    python3 - "$1" <<'PY'
+import datetime
+import hashlib
+import json
+import pathlib
+import subprocess
+import sys
+
+output = pathlib.Path(sys.argv[1])
+def git(*args):
+    return subprocess.run(["git", *args], check=True, capture_output=True).stdout
+
+status = git("status", "--porcelain=v1", "--untracked-files=all").decode("utf-8").splitlines()
+tracked_diff = git("diff", "--binary", "HEAD", "--")
+pathspec = ["src", "scripts", "fixtures", "pom.xml"]
+pathspec.extend(name for name in (
+    "compose.yaml", "compose.override.yaml", "compose.tools.yaml", ".mvn"
+) if pathlib.Path(name).exists())
+untracked_paths = git("ls-files", "--others", "--exclude-standard", "--", *pathspec)
+untracked = []
+for name in sorted(untracked_paths.decode("utf-8").splitlines()):
+    path = pathlib.Path(name)
+    if path.is_file():
+        content = path.read_bytes()
+        untracked.append({
+            "path": name,
+            "sizeBytes": len(content),
+            "sha256": hashlib.sha256(content).hexdigest(),
+        })
+fingerprint = {
+    "gitCommit": git("rev-parse", "HEAD").decode("ascii").strip(),
+    "workingTreeDirty": bool(status),
+    "gitStatusPorcelain": status,
+    "trackedDiffSha256": hashlib.sha256(tracked_diff).hexdigest(),
+    "relevantUntrackedSourceInputs": untracked,
+    "capturedAtUtc": datetime.datetime.now(datetime.timezone.utc).isoformat(),
+}
+identity = {key: value for key, value in fingerprint.items() if key != "capturedAtUtc"}
+fingerprint["fingerprintSha256"] = hashlib.sha256(
+    json.dumps(identity, separators=(",", ":"), ensure_ascii=False).encode("utf-8")
+).hexdigest()
+output.write_text(json.dumps(fingerprint, indent=2) + "\n", encoding="utf-8")
+PY
+}
+capture_fingerprint "$run_directory/pre-execution-fingerprint.json"
 export TEST_RUN_ID="$run_id"
+if [[ -n "${WSL_INTEROP:-}" && ":${WSLENV:-}:" != *":TEST_RUN_ID/w:"* ]]; then
+    export WSLENV="${WSLENV:+$WSLENV:}TEST_RUN_ID/w"
+fi
 if tools_compose run --rm checks 2>&1 | tee "$run_directory/maven-output.log"; then
     test_exit_code=0
 else
     test_exit_code=$?
 fi
 ended_at="$(date -u +%Y-%m-%dT%H:%M:%SZ)"
-python3 - "$run_directory" "$run_id" "$git_commit" "$java_runtime" "$maven_version" \
+capture_fingerprint "$run_directory/post-execution-fingerprint.json"
+python3 - "$run_directory" "$run_id" "$java_runtime" "$maven_version" \
     "$started_at" "$ended_at" "$test_exit_code" <<'PY'
 import hashlib
 import json
 import pathlib
-import subprocess
 import sys
 import xml.etree.ElementTree as ET
 
 directory = pathlib.Path(sys.argv[1])
-run_id, commit, java_runtime, maven_version, started, ended = sys.argv[2:8]
-exit_code = int(sys.argv[8])
+run_id, java_runtime, maven_version, started, ended = sys.argv[2:7]
+exit_code = int(sys.argv[7])
+pre_fingerprint_path = directory / "pre-execution-fingerprint.json"
+post_fingerprint_path = directory / "post-execution-fingerprint.json"
+pre_fingerprint = json.loads(pre_fingerprint_path.read_text(encoding="utf-8"))
+post_fingerprint = json.loads(post_fingerprint_path.read_text(encoding="utf-8"))
+source_inputs_changed = pre_fingerprint["fingerprintSha256"] != post_fingerprint["fingerprintSha256"]
 report_directory = directory / "surefire-reports"
 reports = sorted(report_directory.glob("TEST-*.xml"))
 totals = {"executed": 0, "failed": 0, "errored": 0, "skipped": 0, "postgresExecuted": 0}
@@ -51,20 +104,24 @@ for report in reports:
         if suite.attrib.get("name") == "com.prreview.persistence.repository.PostgresJobRepositoryTest":
             totals["postgresExecuted"] += tests
 output = directory / "maven-output.log"
-git_status = subprocess.run(
-    ["git", "status", "--porcelain=v1", "--untracked-files=all"],
-    check=True, capture_output=True,
-).stdout.decode("utf-8").splitlines()
-git_diff = subprocess.run(
-    ["git", "diff", "--binary", "HEAD", "--"],
-    check=True, capture_output=True,
-).stdout
+evidence_complete = (
+    bool(reports)
+    and not exit_code
+    and not totals["failed"]
+    and not totals["errored"]
+    and not totals["skipped"]
+    and totals["postgresExecuted"] == 9
+)
 metadata = {
     "executionId": run_id,
-    "gitCommit": commit,
-    "workingTreeDirty": bool(git_status),
-    "gitStatusPorcelain": git_status,
-    "gitDiffSha256": hashlib.sha256(git_diff).hexdigest(),
+    "gitCommit": pre_fingerprint["gitCommit"],
+    "preExecutionFingerprintFile": pre_fingerprint_path.name,
+    "preExecutionFingerprint": pre_fingerprint,
+    "postExecutionFingerprintFile": post_fingerprint_path.name,
+    "postExecutionFingerprint": post_fingerprint,
+    "sourceInputsChangedDuringExecution": source_inputs_changed,
+    "executionEvidencePotentiallyInconsistent": source_inputs_changed,
+    "executionEvidenceComplete": evidence_complete,
     "javaRuntime": java_runtime,
     "mavenVersion": maven_version,
     "startedAtUtc": started,
@@ -75,11 +132,12 @@ metadata = {
     "surefireReportsDirectory": "surefire-reports",
     "xmlReports": [report.name for report in reports],
     "totals": totals,
-    "exitCode": exit_code,
+    "testCommandExitCode": exit_code,
+    "exitCode": 0 if evidence_complete else 1,
 }
 (directory / "execution.json").write_text(json.dumps(metadata, indent=2) + "\n", encoding="utf-8")
 print("Test evidence:", directory)
 print("Tests={executed}, failures={failed}, errors={errored}, skipped={skipped}, PostgreSQL={postgresExecuted}".format(**totals))
-if not reports or exit_code or totals["failed"] or totals["errored"] or totals["skipped"] or totals["postgresExecuted"] != 9:
+if not evidence_complete:
     raise SystemExit(1)
 PY

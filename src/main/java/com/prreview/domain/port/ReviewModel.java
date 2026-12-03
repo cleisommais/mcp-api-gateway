@@ -32,8 +32,25 @@ public interface ReviewModel {
     }
 
     final class RequestTooLarge extends java.io.IOException {
-        public RequestTooLarge() { super("Model request exceeds the conservative context budget; request not sent"); }
-        public RequestTooLarge(String message) { super(message); }
+        public final String providerMessage;
+        public final Long requestedTokens;
+        public final Long availableTokens;
+
+        public RequestTooLarge() {
+            this("Model request exceeds the conservative context budget; request not sent", null, null, null);
+        }
+
+        public RequestTooLarge(String message) {
+            this(message, null, null, null);
+        }
+
+        public RequestTooLarge(
+                String message, String providerMessage, Long requestedTokens, Long availableTokens) {
+            super(message);
+            this.providerMessage = providerMessage;
+            this.requestedTokens = requestedTokens;
+            this.availableTokens = availableTokens;
+        }
     }
     class IncompleteGeneration extends java.io.IOException {
         public IncompleteGeneration(String message) { super(message); }

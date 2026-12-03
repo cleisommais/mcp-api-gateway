@@ -297,6 +297,48 @@ public class OllamaModelClientTest {
     }
 
     @Test
+    void translatesObservedOllamaContextOverflowAndPreservesTokenCountsAndDetails() throws Exception {
+        String message =
+                "request (40067 tokens) exceeds the available context size (32768 tokens), try increasing it";
+        var model = startError(400, Json.write(Map.of("error", message)));
+
+        var error = assertThrows(ReviewModel.RequestTooLarge.class,
+                () -> model.generate("policy", "data", ReviewEngine.SCHEMA));
+        assertEquals(message, error.providerMessage);
+        assertTrue(error.getMessage().contains(message));
+        assertEquals(40067L, error.requestedTokens);
+        assertEquals(32768L, error.availableTokens);
+    }
+
+    @Test
+    void parsesVariableRequestedAndAvailableContextCounts() throws Exception {
+        var model = startError(400, Json.write(Map.of(
+                "error",
+                "request (51012 tokens) exceeds the available context size (16384 tokens), try increasing it")));
+
+        var error = assertThrows(ReviewModel.RequestTooLarge.class,
+                () -> model.generate("policy", "data", ReviewEngine.SCHEMA));
+        assertEquals(51012L, error.requestedTokens);
+        assertEquals(16384L, error.availableTokens);
+    }
+
+    @Test
+    void preservesBothPreviouslyRecognizedContextOverflowMessages() throws Exception {
+        for (String message : List.of(
+                "input length exceeds the context length",
+                "the input length exceeds the context length")) {
+            var model = startError(400, Json.write(Map.of("error", message)));
+            var error = assertThrows(ReviewModel.RequestTooLarge.class,
+                    () -> model.generate("policy", "data", ReviewEngine.SCHEMA));
+            assertEquals(message, error.providerMessage);
+            assertEquals(null, error.requestedTokens);
+            assertEquals(null, error.availableTokens);
+            server.stop(0);
+            server = null;
+        }
+    }
+
+    @Test
     void keepsUnrelatedHttp400ErrorsDistinctFromContextOverflow() throws Exception {
         var model = startError(400, Json.write(Map.of("error", "model not found")));
 
@@ -304,6 +346,16 @@ public class OllamaModelClientTest {
                 () -> model.generate("policy", "data", ReviewEngine.SCHEMA));
         assertFalse(error instanceof ReviewModel.RequestTooLarge);
         assertTrue(error.getMessage().contains("model not found"));
+    }
+
+    @Test
+    void keepsInvalidJsonAndUnrecognizedProviderErrorsAsOrdinaryHttpErrors() throws Exception {
+        var model = startError(400, "{not-json");
+
+        var error = assertThrows(java.io.IOException.class,
+                () -> model.generate("policy", "data", ReviewEngine.SCHEMA));
+        assertFalse(error instanceof ReviewModel.RequestTooLarge);
+        assertTrue(error.getMessage().contains("{not-json"));
     }
 
     private OllamaModelClient startError(int status, String errorBody) throws Exception {

@@ -18,6 +18,11 @@ foreach ($directory in @($testRunDirectory, $privateRunDirectory)) {
     if ($LASTEXITCODE -ne 0) { throw "Could not restrict evidence directory permissions: $directory" }
 }
 
+$productionConfigPath = Join-Path $privateRunDirectory 'production-config.json'
+& (Join-Path $PSScriptRoot 'Capture-WorkerConfig.ps1') `
+    -ContainerName 'mcp-api-gateway-agent-worker-1' -OutputPath $productionConfigPath | Out-Null
+$productionConfigHash = (Get-FileHash -LiteralPath $productionConfigPath -Algorithm SHA256).Hash.ToLowerInvariant()
+
 $priorErrorActionPreference = $ErrorActionPreference
 $ErrorActionPreference = 'Continue'
 $javaOutput = & docker run --rm $image java -version 2>&1
@@ -44,6 +49,7 @@ $startedAt = [DateTime]::UtcNow
 $startedAtText = $startedAt.ToString('o')
 $outputFile = Join-Path $testRunDirectory 'maven-output.log'
 $containerEvidencePath = "/workspace/reports/phase3/semantic-replays/$runId"
+$containerProductionConfigPath = "$containerEvidencePath/production-config.json"
 $containerArguments = @(
     'run', '--rm',
     '-v', "$($repoRoot):/workspace",
@@ -55,6 +61,7 @@ $containerArguments = @(
     '-e', "VERIFIER_REPLAY_GIT_COMMIT=$gitCommit",
     '-e', "VERIFIER_REPLAY_DIFF_SHA256=$diffSha256",
     '-e', "VERIFIER_REPLAY_MAVEN_VERSION=$mavenVersion",
+    '-e', "VERIFIER_REPLAY_PRODUCTION_CONFIG=$containerProductionConfigPath",
     $image, 'mvn', '--batch-mode', '--offline',
     '-Dtest=VerifierCorpusReplay',
     '-Dsurefire.failIfNoSpecifiedTests=true',
@@ -92,6 +99,8 @@ $metadata = [ordered]@{
     gitDiffSha256 = $diffSha256
     javaRuntime = $javaRuntime
     mavenVersion = $mavenVersion
+    productionConfigurationSnapshot = "../phase3/semantic-replays/$runId/production-config.json"
+    productionConfigurationSnapshotSha256 = $productionConfigHash
     startedAtUtc = $startedAtText
     endedAtUtc = $endedAt.ToString('o')
     durationSeconds = [Math]::Round(($endedAt - $startedAt).TotalSeconds, 3)

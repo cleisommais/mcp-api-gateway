@@ -28,6 +28,8 @@ import org.junit.jupiter.api.Test;
 
 class VerifierCorpusReplay {
     private static final String MODEL = "gpt-oss:20b";
+    private static final List<String> PRIMARY_GENERATION_SETTINGS =
+            List.of("MODEL_PROVIDER", "OLLAMA_MODEL", "OLLAMA_THINK", "REVIEW_OUTPUT_TOKENS");
     private static final List<Corpus> CORPORA = List.of(
             new Corpus("ui", "reports/phase3/captured-prs/ui", "verifier-corpus-ui.json",
                     List.of("verifier-ui-001", "verifier-ui-002", "verifier-ui-003",
@@ -39,11 +41,40 @@ class VerifierCorpusReplay {
                     List.of("verifier-array-001")));
 
     @Test
-    void replayConfigurationMatchesReviewedProductionSettingsExceptRecordedDifferences() {
+    void replayConfigurationUsesSnapshotAndClassifiesFrozenPrimarySettingsAsInactive() {
         var replay = replayConfig(11434);
-        var comparison = productionConfigurationComparison(replay);
-        var differences = Json.list(comparison.get("differences")).stream().map(Json::map).toList();
+        var production = Map.<String, Object>ofEntries(
+                Map.entry("MODEL_PROVIDER", "ollama"),
+                Map.entry("OLLAMA_MODEL", MODEL),
+                Map.entry("OLLAMA_THINK", "low"),
+                Map.entry("OLLAMA_CONTEXT_LENGTH", "32768"),
+                Map.entry("OLLAMA_MAX_OUTPUT_TOKENS", "16384"),
+                Map.entry("REVIEW_OUTPUT_TOKENS", "8192"),
+                Map.entry("RECOVERY_OUTPUT_TOKENS", "12288"),
+                Map.entry("VERIFIER_PROVIDER", "ollama"),
+                Map.entry("VERIFIER_MODEL", MODEL),
+                Map.entry("VERIFIER_THINK", "low"),
+                Map.entry("VERIFIER_OUTPUT_TOKENS", "4096"),
+                Map.entry("REVIEW_MODE", "verified"),
+                Map.entry("REVIEW_EXECUTION_MODE", "phase-separated"),
+                Map.entry("REVIEW_FILES_PER_BATCH", "1"),
+                Map.entry("REVIEW_PUBLICATION_GATE", "recall"),
+                Map.entry("REVIEW_INVESTIGATION", "false"),
+                Map.entry("REVIEW_DISCOVERY_PASS", "context"),
+                Map.entry("OLLAMA_TEMPERATURE", 0));
+        var snapshot = Map.<String, Object>of(
+                "snapshotId", "captured-fixture",
+                "capturedAtUtc", "2026-12-03T19:31:42Z",
+                "container", Map.of("name", "agent-worker", "imageId", "sha256:fixture"),
+                "applicationExecutable", Map.of("sha256", "fixture"),
+                "effectiveRelevantConfiguration", production);
+        var comparison = productionConfigurationComparison(replay, snapshot);
+        var differences =
+                Json.list(comparison.get("activeParameterDifferences")).stream().map(Json::map).toList();
+        var inactive =
+                Json.list(comparison.get("inactiveParameterDifferences")).stream().map(Json::map).toList();
 
+        assertEquals("8192", replay.get("REVIEW_OUTPUT_TOKENS"));
         assertEquals("4096", replay.get("VERIFIER_OUTPUT_TOKENS"));
         assertEquals("low", replay.get("OLLAMA_THINK"));
         assertEquals(2, differences.size());
@@ -51,8 +82,14 @@ class VerifierCorpusReplay {
                 .filter(item -> "REVIEW_DISCOVERY_PASS".equals(item.get("setting")))
                 .findFirst().orElseThrow();
         assertEquals("context", discovery.get("productionValue"));
-        assertEquals("false", discovery.get("replayValue"));
+        assertEquals("false", discovery.get("harnessValue"));
         assertTrue(String.valueOf(discovery.get("reason")).contains("no saved discovery responses"));
+        assertEquals(PRIMARY_GENERATION_SETTINGS.size(), inactive.size());
+        assertTrue(inactive.stream().allMatch(item -> Boolean.FALSE.equals(item.get("activeForExperiment"))));
+        assertTrue(inactive.stream().anyMatch(item ->
+                "REVIEW_OUTPUT_TOKENS".equals(item.get("setting"))
+                        && Boolean.FALSE.equals(item.get("different"))));
+        assertEquals("captured-fixture", Json.map(comparison.get("productionSnapshot")).get("snapshotId"));
     }
 
     @Test
@@ -71,6 +108,23 @@ class VerifierCorpusReplay {
         String gitCommit = requiredEnv("VERIFIER_REPLAY_GIT_COMMIT");
         String diffSha256 = requiredEnv("VERIFIER_REPLAY_DIFF_SHA256");
         String mavenVersion = requiredEnv("VERIFIER_REPLAY_MAVEN_VERSION");
+        Path productionConfigPath =
+                Path.of(requiredEnv("VERIFIER_REPLAY_PRODUCTION_CONFIG")).toAbsolutePath().normalize();
+        Map<String, Object> productionSnapshot = readObject(productionConfigPath);
+        Map<String, Object> productionConfiguration =
+                Json.map(productionSnapshot.get("effectiveRelevantConfiguration"));
+        if (Json.text(productionSnapshot, "snapshotId").isBlank()
+                || Json.text(productionSnapshot, "capturedAtUtc").isBlank()
+                || Json.text(Json.map(productionSnapshot.get("container")), "imageId").isBlank()
+                || Json.text(Json.map(productionSnapshot.get("applicationExecutable")), "sha256").isBlank())
+            throw new IOException("Production configuration evidence is missing runtime identity fields");
+        if (!productionConfiguration.containsKey("REVIEW_OUTPUT_TOKENS")
+                || !productionConfiguration.containsKey("VERIFIER_OUTPUT_TOKENS")
+                || !productionConfiguration.containsKey("OLLAMA_TEMPERATURE"))
+            throw new IOException("Production configuration snapshot is missing required allowlisted settings");
+        Path preservedProductionConfig = inputRoot.resolve("production-config.json");
+        copyFile(productionConfigPath, preservedProductionConfig);
+        String productionConfigSha256 = sha256(Files.readAllBytes(preservedProductionConfig));
         Map<String, Object> modelFingerprint = readObject(root.resolve(
                 "reports/phase3/semantic-final/fingerprint.json"));
         Map<String, Object> modelIdentity = Json.map(modelFingerprint.get("models"));
@@ -134,7 +188,8 @@ class VerifierCorpusReplay {
             run.put("executionMode", effectiveConfig.get("REVIEW_EXECUTION_MODE"));
             run.put("publicationGate", effectiveConfig.get("REVIEW_PUBLICATION_GATE"));
             run.put("effectiveConfiguration", safeConfig(effectiveConfig));
-            run.put("productionConfigurationComparison", productionConfigurationComparison(effectiveConfig));
+            run.put("productionConfigurationComparison",
+                    productionConfigurationComparison(effectiveConfig, productionSnapshot));
             run.put("model", MODEL);
             run.put("modelDigest", modelDigest);
             run.put("providerCalls", state.calls.size());
@@ -170,6 +225,13 @@ class VerifierCorpusReplay {
         evidenceManifest.put("endedAtUtc", Instant.now().toString());
         evidenceManifest.put("model", MODEL);
         evidenceManifest.put("modelDigest", modelDigest);
+        evidenceManifest.put("productionConfigurationSnapshot", Map.of(
+                "path", "inputs/production-config.json",
+                "sha256", productionConfigSha256,
+                "snapshotId", productionSnapshot.get("snapshotId"),
+                "capturedAtUtc", productionSnapshot.get("capturedAtUtc"),
+                "container", productionSnapshot.get("container"),
+                "applicationExecutable", productionSnapshot.get("applicationExecutable")));
         evidenceManifest.put("savedResponseModel", MODEL);
         evidenceManifest.put("savedResponseModelDigest", modelDigest);
         evidenceManifest.put("requestModels", allCalls.stream().map(CallRecord::metadata)
@@ -199,11 +261,12 @@ class VerifierCorpusReplay {
     private static Map<String, String> replayConfig(int port) {
         var config = new LinkedHashMap<String, String>();
         config.put("OLLAMA_BASE_URL", "http://127.0.0.1:" + port + "/");
+        config.put("MODEL_PROVIDER", "ollama");
         config.put("OLLAMA_MODEL", MODEL);
         config.put("OLLAMA_CONTEXT_LENGTH", "32768");
         config.put("OLLAMA_MAX_OUTPUT_TOKENS", "16384");
         config.put("OLLAMA_THINK", "low");
-        config.put("REVIEW_OUTPUT_TOKENS", "4096");
+        config.put("REVIEW_OUTPUT_TOKENS", "8192");
         config.put("RECOVERY_OUTPUT_TOKENS", "12288");
         config.put("VERIFIER_PROVIDER", "ollama");
         config.put("VERIFIER_MODEL", MODEL);
@@ -218,50 +281,58 @@ class VerifierCorpusReplay {
         return config;
     }
 
-    private static Map<String, Object> productionConfigurationComparison(Map<String, String> replay) {
-        var production = new LinkedHashMap<String, String>();
-        production.put("OLLAMA_MODEL", MODEL);
-        production.put("OLLAMA_CONTEXT_LENGTH", "32768");
-        production.put("OLLAMA_MAX_OUTPUT_TOKENS", "16384");
-        production.put("OLLAMA_THINK", "low");
-        production.put("REVIEW_OUTPUT_TOKENS", "4096");
-        production.put("RECOVERY_OUTPUT_TOKENS", "12288");
-        production.put("VERIFIER_PROVIDER", "ollama");
-        production.put("VERIFIER_MODEL", MODEL);
-        production.put("VERIFIER_THINK", "low");
-        production.put("VERIFIER_OUTPUT_TOKENS", "4096");
-        production.put("REVIEW_MODE", "verified");
-        production.put("REVIEW_EXECUTION_MODE", "phase-separated");
-        production.put("REVIEW_FILES_PER_BATCH", "1");
-        production.put("REVIEW_PUBLICATION_GATE", "recall");
-        production.put("REVIEW_INVESTIGATION", "false");
-        production.put("REVIEW_DISCOVERY_PASS", "context");
+    private static Map<String, Object> productionConfigurationComparison(
+            Map<String, String> replay, Map<String, Object> snapshot) {
+        Map<String, Object> production =
+                Json.map(snapshot.get("effectiveRelevantConfiguration"));
+        var harness = new LinkedHashMap<String, Object>(safeConfig(replay));
+        harness.put("OLLAMA_TEMPERATURE", 0);
 
-        var differences = new ArrayList<Map<String, Object>>();
+        var activeDifferences = new ArrayList<Map<String, Object>>();
         for (var entry : production.entrySet()) {
-            if ("REVIEW_DISCOVERY_PASS".equals(entry.getKey())) continue;
-            String replayValue = replay.get(entry.getKey());
-            if (!entry.getValue().equals(replayValue)) {
-                differences.add(Map.of(
-                        "setting", entry.getKey(),
-                        "productionValue", entry.getValue(),
-                        "replayValue", String.valueOf(replayValue)));
+            String setting = entry.getKey();
+            if (PRIMARY_GENERATION_SETTINGS.contains(setting) || "OLLAMA_TEMPERATURE".equals(setting))
+                continue;
+            String harnessValue = replay.get(setting);
+            if (!String.valueOf(entry.getValue()).equals(harnessValue)) {
+                String reason = "Effective setting differs from the captured running-container snapshot.";
+                if ("REVIEW_DISCOVERY_PASS".equals(setting))
+                    reason = "This replay uses saved verifier responses only; it has no saved discovery responses.";
+                activeDifferences.add(Map.of(
+                        "setting", setting,
+                        "productionValue", String.valueOf(entry.getValue()),
+                        "harnessValue", String.valueOf(harnessValue),
+                        "reason", reason));
             }
         }
-        differences.add(Map.of(
+        activeDifferences.add(Map.of(
                 "setting", "OLLAMA_BASE_URL",
-                "productionValue", "local Ollama runtime",
-                "replayValue", "loopback fake provider; no inference",
-                "reason", "Replay consumes preserved verifier responses."));
-        differences.add(Map.of(
-                "setting", "REVIEW_DISCOVERY_PASS",
-                "productionValue", "context",
-                "replayValue", "false",
-                "reason", "This replay covers saved verifier responses only; it has no saved discovery responses."));
+                "productionValue", "not captured (excluded from allowlist)",
+                "harnessValue", "loopback fake provider; no inference",
+                "reason", "Frozen verifier replay consumes saved responses and does not call production Ollama."));
+
+        var inactiveDifferences = new ArrayList<Map<String, Object>>();
+        for (String setting : PRIMARY_GENERATION_SETTINGS) {
+            Object productionValue = production.getOrDefault(setting, "not configured");
+            String harnessValue = replay.get(setting);
+            inactiveDifferences.add(Map.of(
+                    "setting", setting,
+                    "productionValue", String.valueOf(productionValue),
+                    "harnessValue", String.valueOf(harnessValue),
+                    "different", !String.valueOf(productionValue).equals(harnessValue),
+                    "activeForExperiment", false,
+                    "reason", "Frozen-primary replay does not execute primary inference."));
+        }
         return Map.of(
-                "productionProfile", production,
-                "replayProfile", safeConfig(replay),
-                "differences", differences);
+                "productionSnapshot", Map.of(
+                        "snapshotId", snapshot.get("snapshotId"),
+                        "capturedAtUtc", snapshot.get("capturedAtUtc"),
+                        "container", snapshot.get("container"),
+                        "applicationExecutable", snapshot.get("applicationExecutable")),
+                "harnessConfiguration", harness,
+                "activeParameterDifferences", activeDifferences,
+                "inactiveParameterDifferences", inactiveDifferences,
+                "equivalenceClaim", "Not asserted; values are compared against the captured container snapshot.");
     }
 
     private static Map<String, Object> safeConfig(Map<String, String> config) {

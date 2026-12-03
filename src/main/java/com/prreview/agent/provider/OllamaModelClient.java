@@ -15,9 +15,15 @@ import java.time.Duration;
 import java.util.List;
 import java.util.Locale;
 import java.util.Map;
+import java.util.regex.Matcher;
+import java.util.regex.Pattern;
 
 /** Direct native inference API; MCP is used separately for repository tools. */
 public final class OllamaModelClient implements ReviewModel {
+    private static final Pattern CONTEXT_OVERFLOW = Pattern.compile(
+            "^request \\((\\d+) tokens\\) exceeds the available context size \\((\\d+) tokens\\), try increasing it$",
+            Pattern.CASE_INSENSITIVE);
+
     public static final class IncompleteGeneration extends ReviewModel.IncompleteGeneration {
         public final long durationMillis, promptTokens, outputTokens;
         public final Long loadMillis;
@@ -302,14 +308,21 @@ public final class OllamaModelClient implements ReviewModel {
         String body = new String(response.body(), java.nio.charset.StandardCharsets.UTF_8);
         if (response.statusCode() != 200) {
             String error = providerError(body);
-            if (response.statusCode() == 400 && isContextOverflow(error))
+            ContextOverflow overflow = response.statusCode() == 400 ? contextOverflow(error) : null;
+            if (overflow != null)
                 throw new ReviewModel.RequestTooLarge(
-                        "Ollama rejected the request because its input exceeds the context length");
-            String detail = error == null ? "" : "; " + error.substring(0, Math.min(error.length(), 512));
+                        "Ollama HTTP 400: " + error,
+                        error,
+                        overflow.requestedTokens(),
+                        overflow.availableTokens());
+            String detail = error == null ? body : error;
+            if (!detail.isBlank()) detail = "; " + detail.substring(0, Math.min(detail.length(), 2048));
             throw new IOException("Ollama HTTP " + response.statusCode() + detail);
         }
         return Json.object(body);
     }
+
+    private record ContextOverflow(Long requestedTokens, Long availableTokens) {}
 
     private static String providerError(String body) {
         try {
@@ -322,11 +335,24 @@ public final class OllamaModelClient implements ReviewModel {
         }
     }
 
-    private static boolean isContextOverflow(String error) {
-        if (error == null) return false;
+    private static ContextOverflow contextOverflow(String error) {
+        if (error == null) return null;
+        Matcher actualFormat = CONTEXT_OVERFLOW.matcher(error.trim());
+        if (actualFormat.matches())
+            return new ContextOverflow(tokenCount(actualFormat.group(1)), tokenCount(actualFormat.group(2)));
         String normalized = error.toLowerCase(Locale.ROOT).replaceAll("\\s+", " ").trim();
-        return normalized.equals("input length exceeds the context length")
-                || normalized.equals("the input length exceeds the context length");
+        if (normalized.equals("input length exceeds the context length")
+                || normalized.equals("the input length exceeds the context length"))
+            return new ContextOverflow(null, null);
+        return null;
+    }
+
+    private static Long tokenCount(String value) {
+        try {
+            return Long.parseLong(value);
+        } catch (NumberFormatException tooLarge) {
+            return null;
+        }
     }
 
     private static long number(Map<String, Object> value, String key) {

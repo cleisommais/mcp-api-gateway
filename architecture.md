@@ -284,7 +284,7 @@ After candidate/audit results have been aggregated, an independent bounded call 
 
 The byte-based token estimator is not an exact tokenizer or a validated upper bound. The larger runtime context does not authorize unbounded input: verifier and overview inputs have separate explicit byte limits. Exhausting any limit yields partial coverage rather than silently skipping files. More files, large patches, audits and candidate verification increase latency; no two-to-five-minute completion guarantee is made. External inference remains explicitly opt-in and repository-scoped.
 
-An Ollama HTTP 400 is converted to `RequestTooLarge` only when its structured error exactly identifies input exceeding the context length, allowing the existing adaptive resegmentation path to run. Other HTTP errors, including unrelated 400 responses, remain explicit provider failures.
+An Ollama HTTP 400 is converted to `RequestTooLarge` only for a recognized context-overflow message. Ollama 0.40.16 reports `request (<requested> tokens) exceeds the available context size (<available> tokens), try increasing it`; the adapter preserves that provider message and extracts both counts. It also retains support for the two previously recognized context-length phrases. Other HTTP errors, including unrelated 400 responses or malformed provider JSON, remain explicit provider failures. The typed signal activates the existing bounded adaptive resegmentation path; failed recovery leaves coverage partial.
 
 ### Publication and merge checks
 
