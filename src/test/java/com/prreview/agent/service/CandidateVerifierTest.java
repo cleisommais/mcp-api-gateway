@@ -61,7 +61,7 @@ public class CandidateVerifierTest {
         historical.put("candidateId", "historical-1");
         historical.put("originalCandidate", Map.copyOf(historical));
         historical.put("provenance", Map.of("report", "stage-b"));
-        var verifier = new CandidateVerifier(model(Json.write(Map.of("summary", "Review",
+        var verifier = new CandidateVerifier(trustedReplayModel(Json.write(Map.of("summary", "Review",
                 "findings", List.of(historical)))), model(decision("supported")), 8192);
         var report = run(verifier);
         var lifecycle = Json.map(Json.list(report.get("candidateLifecycle")).getFirst());
@@ -154,6 +154,32 @@ public class CandidateVerifierTest {
         assertEquals("partial",invalid.get("status"));
         assertEquals("invalid-response",Json.map(Json.list(invalid.get("candidateLifecycle")).getFirst()).get("status"));
     }
+
+    @Test
+    void duplicateUntrustedCandidateIdsReceiveDistinctLifecycleIdentities() throws Exception {
+        var first = new java.util.LinkedHashMap<>(finding);
+        first.put("claim", "The first distinct candidate is affected.");
+        first.put("candidateId", "model-supplied-duplicate");
+        var second = new java.util.LinkedHashMap<>(finding);
+        second.put("claim", "The second distinct candidate is affected.");
+        second.put("candidateId", "model-supplied-duplicate");
+        var firstDecision = Json.map(Json.list(Json.object(decision("uncertain")).get("decisions")).getFirst());
+        var secondDecision = new java.util.LinkedHashMap<>(firstDecision);
+        secondDecision.put("index", 1);
+        String decisions = Json.write(Map.of("decisions", List.of(firstDecision, secondDecision)));
+        var verifier = new CandidateVerifier(model(primary(List.of(first, second))), model(decisions), 8192);
+        verifier.setPublicationGate("recall");
+
+        var report = run(verifier);
+        var lifecycle = Json.list(report.get("candidateLifecycle")).stream().map(Json::map).toList();
+        assertEquals(2, lifecycle.size());
+        assertNotEquals(lifecycle.get(0).get("candidateId"), lifecycle.get(1).get("candidateId"));
+        assertTrue(lifecycle.stream().allMatch(item -> "model-supplied-duplicate".equals(
+                item.get("receivedCandidateId"))));
+        assertTrue(lifecycle.stream().allMatch(item -> "generated".equals(item.get("identitySource"))));
+        assertEquals(true, Json.map(report.get("candidateLifecycleSummary")).get("allAccountedFor"));
+    }
+
     @Test void partialRepairOmissionPreservesEachIdentityAndRejectsUnknownRepairIds() throws Exception {
         for (String gate : List.of("agreement", "recall")) {
             for (boolean unknownId : List.of(false, true)) {
@@ -212,6 +238,21 @@ public class CandidateVerifierTest {
             @Override
             public String name() {
                 return "synthetic";
+            }
+
+            @Override
+            public ModelGeneration generate(
+                    String system, String input, Map<String, Object> schema) {
+                return new ModelGeneration(output, 1, 10, 5);
+            }
+        };
+    }
+
+    private ReviewModel trustedReplayModel(String output) {
+        return new ReviewModel.TrustedCandidateIdentities() {
+            @Override
+            public String name() {
+                return "trusted-replay";
             }
 
             @Override

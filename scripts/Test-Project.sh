@@ -29,6 +29,7 @@ python3 - "$run_directory" "$run_id" "$git_commit" "$java_runtime" "$maven_versi
 import hashlib
 import json
 import pathlib
+import subprocess
 import sys
 import xml.etree.ElementTree as ET
 
@@ -50,9 +51,20 @@ for report in reports:
         if suite.attrib.get("name") == "com.prreview.persistence.repository.PostgresJobRepositoryTest":
             totals["postgresExecuted"] += tests
 output = directory / "maven-output.log"
+git_status = subprocess.run(
+    ["git", "status", "--porcelain=v1", "--untracked-files=all"],
+    check=True, capture_output=True,
+).stdout.decode("utf-8").splitlines()
+git_diff = subprocess.run(
+    ["git", "diff", "--binary", "HEAD", "--"],
+    check=True, capture_output=True,
+).stdout
 metadata = {
     "executionId": run_id,
     "gitCommit": commit,
+    "workingTreeDirty": bool(git_status),
+    "gitStatusPorcelain": git_status,
+    "gitDiffSha256": hashlib.sha256(git_diff).hexdigest(),
     "javaRuntime": java_runtime,
     "mavenVersion": maven_version,
     "startedAtUtc": started,

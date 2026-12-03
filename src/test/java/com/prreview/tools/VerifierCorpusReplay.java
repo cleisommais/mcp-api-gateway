@@ -39,6 +39,23 @@ class VerifierCorpusReplay {
                     List.of("verifier-array-001")));
 
     @Test
+    void replayConfigurationMatchesReviewedProductionSettingsExceptRecordedDifferences() {
+        var replay = replayConfig(11434);
+        var comparison = productionConfigurationComparison(replay);
+        var differences = Json.list(comparison.get("differences")).stream().map(Json::map).toList();
+
+        assertEquals("4096", replay.get("VERIFIER_OUTPUT_TOKENS"));
+        assertEquals("low", replay.get("OLLAMA_THINK"));
+        assertEquals(2, differences.size());
+        var discovery = differences.stream()
+                .filter(item -> "REVIEW_DISCOVERY_PASS".equals(item.get("setting")))
+                .findFirst().orElseThrow();
+        assertEquals("context", discovery.get("productionValue"));
+        assertEquals("false", discovery.get("replayValue"));
+        assertTrue(String.valueOf(discovery.get("reason")).contains("no saved discovery responses"));
+    }
+
+    @Test
     void replaySavedVerifierResponsesWithPrivateEvidencePreserved() throws Exception {
         Path root = Path.of(System.getProperty("user.dir")).toAbsolutePath().normalize();
         Path privateEvidence = Path.of(requiredEnv("VERIFIER_REPLAY_DIR")).toAbsolutePath().normalize();
@@ -117,6 +134,7 @@ class VerifierCorpusReplay {
             run.put("executionMode", effectiveConfig.get("REVIEW_EXECUTION_MODE"));
             run.put("publicationGate", effectiveConfig.get("REVIEW_PUBLICATION_GATE"));
             run.put("effectiveConfiguration", safeConfig(effectiveConfig));
+            run.put("productionConfigurationComparison", productionConfigurationComparison(effectiveConfig));
             run.put("model", MODEL);
             run.put("modelDigest", modelDigest);
             run.put("providerCalls", state.calls.size());
@@ -182,11 +200,15 @@ class VerifierCorpusReplay {
         var config = new LinkedHashMap<String, String>();
         config.put("OLLAMA_BASE_URL", "http://127.0.0.1:" + port + "/");
         config.put("OLLAMA_MODEL", MODEL);
-        config.put("OLLAMA_THINK", "medium");
+        config.put("OLLAMA_CONTEXT_LENGTH", "32768");
+        config.put("OLLAMA_MAX_OUTPUT_TOKENS", "16384");
+        config.put("OLLAMA_THINK", "low");
+        config.put("REVIEW_OUTPUT_TOKENS", "4096");
+        config.put("RECOVERY_OUTPUT_TOKENS", "12288");
         config.put("VERIFIER_PROVIDER", "ollama");
         config.put("VERIFIER_MODEL", MODEL);
         config.put("VERIFIER_THINK", "low");
-        config.put("VERIFIER_OUTPUT_TOKENS", "1536");
+        config.put("VERIFIER_OUTPUT_TOKENS", "4096");
         config.put("REVIEW_MODE", "verified");
         config.put("REVIEW_EXECUTION_MODE", "phase-separated");
         config.put("REVIEW_FILES_PER_BATCH", "1");
@@ -194,6 +216,52 @@ class VerifierCorpusReplay {
         config.put("REVIEW_INVESTIGATION", "false");
         config.put("REVIEW_DISCOVERY_PASS", "false");
         return config;
+    }
+
+    private static Map<String, Object> productionConfigurationComparison(Map<String, String> replay) {
+        var production = new LinkedHashMap<String, String>();
+        production.put("OLLAMA_MODEL", MODEL);
+        production.put("OLLAMA_CONTEXT_LENGTH", "32768");
+        production.put("OLLAMA_MAX_OUTPUT_TOKENS", "16384");
+        production.put("OLLAMA_THINK", "low");
+        production.put("REVIEW_OUTPUT_TOKENS", "4096");
+        production.put("RECOVERY_OUTPUT_TOKENS", "12288");
+        production.put("VERIFIER_PROVIDER", "ollama");
+        production.put("VERIFIER_MODEL", MODEL);
+        production.put("VERIFIER_THINK", "low");
+        production.put("VERIFIER_OUTPUT_TOKENS", "4096");
+        production.put("REVIEW_MODE", "verified");
+        production.put("REVIEW_EXECUTION_MODE", "phase-separated");
+        production.put("REVIEW_FILES_PER_BATCH", "1");
+        production.put("REVIEW_PUBLICATION_GATE", "recall");
+        production.put("REVIEW_INVESTIGATION", "false");
+        production.put("REVIEW_DISCOVERY_PASS", "context");
+
+        var differences = new ArrayList<Map<String, Object>>();
+        for (var entry : production.entrySet()) {
+            if ("REVIEW_DISCOVERY_PASS".equals(entry.getKey())) continue;
+            String replayValue = replay.get(entry.getKey());
+            if (!entry.getValue().equals(replayValue)) {
+                differences.add(Map.of(
+                        "setting", entry.getKey(),
+                        "productionValue", entry.getValue(),
+                        "replayValue", String.valueOf(replayValue)));
+            }
+        }
+        differences.add(Map.of(
+                "setting", "OLLAMA_BASE_URL",
+                "productionValue", "local Ollama runtime",
+                "replayValue", "loopback fake provider; no inference",
+                "reason", "Replay consumes preserved verifier responses."));
+        differences.add(Map.of(
+                "setting", "REVIEW_DISCOVERY_PASS",
+                "productionValue", "context",
+                "replayValue", "false",
+                "reason", "This replay covers saved verifier responses only; it has no saved discovery responses."));
+        return Map.of(
+                "productionProfile", production,
+                "replayProfile", safeConfig(replay),
+                "differences", differences);
     }
 
     private static Map<String, Object> safeConfig(Map<String, String> config) {

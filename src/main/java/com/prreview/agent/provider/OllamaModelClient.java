@@ -13,6 +13,7 @@ import java.net.http.HttpRequest;
 import java.net.http.HttpResponse;
 import java.time.Duration;
 import java.util.List;
+import java.util.Locale;
 import java.util.Map;
 
 /** Direct native inference API; MCP is used separately for repository tools. */
@@ -299,10 +300,33 @@ public final class OllamaModelClient implements ReviewModel {
         if (remaining <= 0) throw new java.net.http.HttpTimeoutException("Review deadline exhausted before HTTP request");
         var response = com.prreview.common.json.BoundedHttp.send(http, builder.build(), Duration.ofNanos(remaining), 256_000);
         String body = new String(response.body(), java.nio.charset.StandardCharsets.UTF_8);
-        if (response.statusCode() != 200)
-            throw new IOException(
-                    "Ollama HTTP " + response.statusCode() + "; check runtime/model availability");
+        if (response.statusCode() != 200) {
+            String error = providerError(body);
+            if (response.statusCode() == 400 && isContextOverflow(error))
+                throw new ReviewModel.RequestTooLarge(
+                        "Ollama rejected the request because its input exceeds the context length");
+            String detail = error == null ? "" : "; " + error.substring(0, Math.min(error.length(), 512));
+            throw new IOException("Ollama HTTP " + response.statusCode() + detail);
+        }
         return Json.object(body);
+    }
+
+    private static String providerError(String body) {
+        try {
+            Map<String, Object> errorBody = Json.object(body);
+            if (errorBody == null) return null;
+            Object value = errorBody.get("error");
+            return value instanceof String text && !text.isBlank() ? text.trim() : null;
+        } catch (IOException | ClassCastException | IllegalArgumentException malformed) {
+            return null;
+        }
+    }
+
+    private static boolean isContextOverflow(String error) {
+        if (error == null) return false;
+        String normalized = error.toLowerCase(Locale.ROOT).replaceAll("\\s+", " ").trim();
+        return normalized.equals("input length exceeds the context length")
+                || normalized.equals("the input length exceeds the context length");
     }
 
     private static long number(Map<String, Object> value, String key) {

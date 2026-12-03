@@ -4,6 +4,7 @@ import static org.junit.jupiter.api.Assertions.*;
 
 import com.prreview.agent.service.ReviewEngine;
 import com.prreview.common.json.Json;
+import com.prreview.domain.port.ReviewModel;
 import com.sun.net.httpserver.HttpServer;
 
 import org.junit.jupiter.api.AfterEach;
@@ -284,6 +285,41 @@ public class OllamaModelClientTest {
         assertEquals("medium", captured.get().get("think"));
         assertThrows(
                 IllegalArgumentException.class, () -> OllamaModelClient.parseThinking("invalid"));
+    }
+
+    @Test
+    void translatesStructuredContextOverflowIntoAdaptiveRetrySignal() throws Exception {
+        var model = startError(400,
+                Json.write(Map.of("error", "the input length exceeds the context length")));
+
+        assertThrows(ReviewModel.RequestTooLarge.class,
+                () -> model.generate("policy", "data", ReviewEngine.SCHEMA));
+    }
+
+    @Test
+    void keepsUnrelatedHttp400ErrorsDistinctFromContextOverflow() throws Exception {
+        var model = startError(400, Json.write(Map.of("error", "model not found")));
+
+        var error = assertThrows(java.io.IOException.class,
+                () -> model.generate("policy", "data", ReviewEngine.SCHEMA));
+        assertFalse(error instanceof ReviewModel.RequestTooLarge);
+        assertTrue(error.getMessage().contains("model not found"));
+    }
+
+    private OllamaModelClient startError(int status, String errorBody) throws Exception {
+        server = HttpServer.create(new InetSocketAddress("127.0.0.1", 0), 0);
+        server.createContext("/api/chat", exchange -> {
+            exchange.getRequestBody().readAllBytes();
+            byte[] response = errorBody.getBytes(StandardCharsets.UTF_8);
+            exchange.sendResponseHeaders(status, response.length);
+            try (var output = exchange.getResponseBody()) {
+                output.write(response);
+            }
+        });
+        server.start();
+        return new OllamaModelClient(
+                URI.create("http://127.0.0.1:" + server.getAddress().getPort() + "/"),
+                "fake", 8192, Duration.ofSeconds(2));
     }
 
     private OllamaModelClient start(

@@ -5,8 +5,25 @@ import com.prreview.domain.model.ModelGeneration;
 import java.util.Map;
 
 public interface ReviewModel {
+    /** Marker for offline replay adapters whose frozen candidate identities are trusted. */
+    interface TrustedCandidateIdentities extends ReviewModel {
+        @Override
+        default boolean preservesCandidateIdentities() {
+            return true;
+        }
+    }
+
+    default boolean preservesCandidateIdentities() {
+        return false;
+    }
+
     interface Delegating extends ReviewModel {
         ReviewModel delegate();
+
+        @Override
+        default boolean preservesCandidateIdentities() {
+            return delegate().preservesCandidateIdentities();
+        }
 
         @Override
         default java.util.List<java.util.Map<String, Object>> outstandingCandidates() {
@@ -16,6 +33,7 @@ public interface ReviewModel {
 
     final class RequestTooLarge extends java.io.IOException {
         public RequestTooLarge() { super("Model request exceeds the conservative context budget; request not sent"); }
+        public RequestTooLarge(String message) { super(message); }
     }
     class IncompleteGeneration extends java.io.IOException {
         public IncompleteGeneration(String message) { super(message); }

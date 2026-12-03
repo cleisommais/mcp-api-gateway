@@ -17,6 +17,29 @@ if ($mavenExitCode) { throw 'Could not identify the Maven test runtime' }
 $javaRuntime = ($javaOutput | ForEach-Object { $_.ToString() }) -join [Environment]::NewLine
 $mavenVersion = ($mavenOutput | ForEach-Object { $_.ToString() }) -join [Environment]::NewLine
 $gitCommit = (git rev-parse HEAD).Trim()
+$gitStatus = @(git status --porcelain=v1 --untracked-files=all)
+$diffProcessInfo = New-Object System.Diagnostics.ProcessStartInfo
+$diffProcessInfo.FileName = (Get-Command git -ErrorAction Stop).Source
+$diffProcessInfo.Arguments = 'diff --binary HEAD --'
+$diffProcessInfo.WorkingDirectory = (Get-Location).Path
+$diffProcessInfo.UseShellExecute = $false
+$diffProcessInfo.RedirectStandardOutput = $true
+$diffProcess = New-Object System.Diagnostics.Process
+$diffProcess.StartInfo = $diffProcessInfo
+$null = $diffProcess.Start()
+$diffStream = New-Object System.IO.MemoryStream
+$diffProcess.StandardOutput.BaseStream.CopyTo($diffStream)
+$diffProcess.WaitForExit()
+if ($diffProcess.ExitCode -ne 0) { throw 'Could not capture the tracked Git diff' }
+$sha256 = [Security.Cryptography.SHA256]::Create()
+try {
+    $gitDiffSha256 = [BitConverter]::ToString($sha256.ComputeHash($diffStream.ToArray())).Replace('-', '').ToLowerInvariant()
+}
+finally {
+    $sha256.Dispose()
+    $diffStream.Dispose()
+    $diffProcess.Dispose()
+}
 $startedAt = [DateTime]::UtcNow.ToString('o')
 $outputFile = Join-Path $runDirectory 'maven-output.log'
 $priorRunId = $env:TEST_RUN_ID
@@ -58,6 +81,9 @@ $outputHash = if (Test-Path -LiteralPath $outputFile) { (Get-FileHash -LiteralPa
 $metadata = [ordered]@{
     executionId = $runId
     gitCommit = $gitCommit
+    workingTreeDirty = ($gitStatus.Count -gt 0)
+    gitStatusPorcelain = $gitStatus
+    gitDiffSha256 = $gitDiffSha256
     javaRuntime = $javaRuntime
     mavenVersion = $mavenVersion
     startedAtUtc = $startedAt

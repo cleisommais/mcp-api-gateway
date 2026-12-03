@@ -483,18 +483,33 @@ other for other claims, or uncertain if unclear. Both classifications are requir
 
     private List<Map<String, Object>> identify(List<?> findings, String context) throws Exception {
         var result = new ArrayList<Map<String, Object>>();
+        var observedIds = new java.util.HashSet<String>();
+        boolean trustSuppliedIds = primary.preservesCandidateIdentities();
         for (int index = 0; index < findings.size(); index++) {
             Object finding = findings.get(index);
-            String replayId = finding instanceof Map<?, ?> map
+            String suppliedId = finding instanceof Map<?, ?> map
                     && map.get("candidateId") instanceof String text && !text.isBlank() ? text : null;
-            String id = replayId == null
-                    ? java.util.HexFormat.of().formatHex(java.security.MessageDigest.getInstance("SHA-256")
-                            .digest((Json.write(canonical(Json.object(context))) + "\n" + index + "\n"
-                                    + Json.write(canonical(finding))).getBytes(java.nio.charset.StandardCharsets.UTF_8)))
-                    : replayId;
+            String id = trustSuppliedIds && suppliedId != null
+                    && !lifecycle.containsKey(suppliedId) && observedIds.add(suppliedId) ? suppliedId : null;
+            if (id == null) {
+                String generated = java.util.HexFormat.of().formatHex(
+                        java.security.MessageDigest.getInstance("SHA-256")
+                                .digest((Json.write(canonical(Json.object(context))) + "\n" + index + "\n"
+                                        + Json.write(canonical(finding)))
+                                        .getBytes(java.nio.charset.StandardCharsets.UTF_8)));
+                id = generated;
+                int suffix = 1;
+                while (lifecycle.containsKey(id) || !observedIds.add(id))
+                    id = generated + "-" + suffix++;
+            }
             var entry = new LinkedHashMap<String, Object>();
-            entry.put("candidateId", id); entry.put("status", "unresolved"); entry.put("original", finding);
-            lifecycle.putIfAbsent(id, entry);
+            entry.put("candidateId", id);
+            entry.put("identitySource", trustSuppliedIds && id.equals(suppliedId) ? "trusted-replay" : "generated");
+            if (suppliedId != null) entry.put("receivedCandidateId", suppliedId);
+            entry.put("status", "unresolved");
+            entry.put("original", finding);
+            if (lifecycle.putIfAbsent(id, entry) != null)
+                throw new IllegalStateException("Candidate identity collision during lifecycle registration");
             var candidate = new LinkedHashMap<String, Object>();
             if (finding instanceof Map<?, ?>) candidate.putAll(Json.map(finding));
             else candidate.put("invalidValue", finding);

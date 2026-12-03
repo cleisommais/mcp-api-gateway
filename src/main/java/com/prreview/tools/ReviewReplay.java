@@ -138,7 +138,7 @@ public final class ReviewReplay {
         }
         var assigned = new java.util.HashMap<String, String>();
         String name = "frozen:" + report.get("model");
-        return new com.prreview.domain.port.ReviewModel() {
+        return new com.prreview.domain.port.ReviewModel.TrustedCandidateIdentities() {
             @Override
             public String name() {
                 return name;
@@ -208,7 +208,7 @@ public final class ReviewReplay {
         var assigned = new java.util.HashSet<Integer>();
         var outputs = new java.util.HashMap<String, String>();
         String name = "frozen-findings:" + String.join("+", models);
-        return new com.prreview.domain.port.ReviewModel() {
+        return new com.prreview.domain.port.ReviewModel.TrustedCandidateIdentities() {
             @Override
             public String name() {
                 return name;

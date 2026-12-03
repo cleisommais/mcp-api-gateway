@@ -72,6 +72,10 @@ Return the original review schema, including the claim classifications requested
 
     @Override public ReviewModel delegate() { return primary; }
 
+    @Override public boolean preservesCandidateIdentities() {
+        return !propose && primary.preservesCandidateIdentities();
+    }
+
     @Override public InputBudget inputBudget(String system, String input, Map<String, Object> schema) throws Exception {
         return primary.inputBudget(system, input, schema);
     }
