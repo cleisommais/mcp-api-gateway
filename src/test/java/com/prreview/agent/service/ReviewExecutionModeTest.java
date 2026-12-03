@@ -55,6 +55,11 @@ class ReviewExecutionModeTest {
                 "changeDescription", "Changes the call."));
     }
 
+    private static String primary(List<Map<String, Object>> findings) throws java.io.IOException {
+        return Json.write(Map.of("summary", "Review complete.", "findings", findings,
+                "changeDescription", "Changes the calls."));
+    }
+
     private static String uncertain() throws java.io.IOException {
         return Json.write(Map.of("decisions", List.of(Map.of(
                 "index", 0, "verdict", "uncertain", "reason", "Contract unavailable.",
@@ -107,8 +112,12 @@ class ReviewExecutionModeTest {
 
     private static Map<String, Object> run(CandidateVerifier verifier, boolean separated, String profile, int batches)
             throws Exception {
-        var source = source();
-        var report = new ReviewEngine(16384, batches, profile, 1536, 1, true)
+        return run(verifier, separated, profile, batches, source(), 1);
+    }
+
+    private static Map<String, Object> run(CandidateVerifier verifier, boolean separated, String profile, int batches,
+            ChangeSource source, int filesPerBatch) throws Exception {
+        var report = new ReviewEngine(16384, batches, profile, 1536, filesPerBatch, true)
                 .review(source, source.snapshot(), verifier, separated);
         verifier.annotate(report);
         return Json.object(Json.write(report));
@@ -467,6 +476,110 @@ class ReviewExecutionModeTest {
                 assertNotEquals("verified", check.get("status"));
             }
             assertEquals(2, Json.list(report.get("findings")).size());
+        }
+    }
+
+    @Test
+    void recallRetainsUnavailableCandidateAndMarksMixedBatchCoveragePartialInBothModes() throws Exception {
+        String path = "Mixed.java";
+        String patch = "@@ -1 +1,2 @@\n-old();\n+broken();\n+brokenAgain();";
+        var snapshot = new ChangeSnapshot("github", "owner/repo", 1, "Change", "", BASE, HEAD,
+                "owner/repo", "open", 2, true,
+                List.of(new FileChange(path, "modified", patch, true, 2, 1, "source")));
+        ChangeSource mixedSource = new ChangeSource() {
+            public ChangeSnapshot snapshot() { return snapshot; }
+            public String fileAtCommit(String sha, String file) {
+                assertEquals(path, file);
+                assertTrue(List.of(BASE, HEAD).contains(sha));
+                return HEAD.equals(sha) ? "broken();\nbrokenAgain();\ncontract();"
+                        : "old();\ncontract();";
+            }
+            public boolean isCurrent(ChangeSnapshot actual) { return actual == snapshot; }
+            public void close() {}
+        };
+        var first = finding(path);
+        first.put("claim", "The first changed call is supported.");
+        var second = finding(path);
+        second.put("line", 2);
+        second.put("evidence", "brokenAgain();");
+        second.put("claim", "The second changed call is disputed.");
+
+        for (boolean separated : List.of(false, true)) {
+            var verifier = new CandidateVerifier(
+                    model((system, input) -> primary(List.of(first, second))),
+                    model((system, input) -> {
+                        var candidates = Json.list(Json.object(input).get("candidates"));
+                        String candidatePath = Json.text(Json.map(candidates.getFirst()), "file");
+                        var evidence = List.of(Map.of(
+                                "file", candidatePath, "line", 3, "column", 1, "text", "contract();"));
+                        var supported = Map.of(
+                                "index", 0, "verdict", "supported", "reason", "Pinned support is available.",
+                                "claimType", "other", "claimNature", "other", "occurrences", List.of(),
+                                "runtimeEvidence", evidence, "counterEvidence", List.of(),
+                                "causalExplanation", Map.of(
+                                        "trigger", "ordinary input", "executionPath", "caller invokes the call",
+                                        "effect", "the result follows the pinned contract"));
+                        var disputed = Map.of(
+                                "index", 1, "verdict", "disputed", "reason", "Counterevidence check is unavailable.",
+                                "claimType", "other", "claimNature", "other", "occurrences", List.of(),
+                                "runtimeEvidence", List.of(), "counterEvidence", evidence,
+                                "causalExplanation", Map.of(
+                                        "trigger", "ordinary input", "executionPath", "caller invokes the call",
+                                        "effect", "the claim would not occur"));
+                        return Json.write(Map.of("decisions", List.of(supported, disputed)));
+                    }), 12000);
+            verifier.setPublicationGate("recall");
+            verifier.setSource(file -> "broken();\nbrokenAgain();\ncontract();");
+            verifier.setFactualCounterevidenceVerifier((candidate, evidence, payload) -> {
+                if (Json.text(candidate, "claim").equals("The second changed call is disputed."))
+                    throw new java.io.IOException("counterevidence context unavailable");
+                return false;
+            });
+
+            var report = run(verifier, separated, "original", 10, mixedSource, 1);
+            assertEquals("partial", report.get("status"), "separated=" + separated);
+            assertEquals("partial", Json.map(Json.list(report.get("coverage")).getFirst()).get("status"));
+            assertEquals(true, Json.map(report.get("candidateLifecycleSummary")).get("allAccountedFor"));
+            assertEquals(2, Json.map(report.get("candidateLifecycleSummary")).get("total"));
+            var batches = Json.list(Json.map(report.get("verification")).get("batches"));
+            assertEquals(1, batches.size());
+            var batch = Json.map(batches.getFirst());
+            assertEquals("context-unavailable", batch.get("status"));
+            assertEquals(1, batch.get("contextFailures"));
+            var incomplete = Json.list(batch.get("incompleteCandidates"));
+            assertEquals(1, incomplete.size());
+            assertEquals("IOException", Json.map(incomplete.getFirst()).get("detail"));
+            assertEquals(Json.list(batch.get("candidateIds")).get(1),
+                    Json.map(incomplete.getFirst()).get("candidateId"));
+
+            var checks = Json.list(batch.get("evidenceChecks")).stream().map(Json::map)
+                    .collect(java.util.stream.Collectors.toMap(check -> ((Number) check.get("index")).intValue(),
+                            check -> check));
+            assertEquals("supported", checks.get(0).get("semanticOutcome"));
+            assertEquals("published", checks.get(0).get("outcome"));
+            assertEquals("unavailable", checks.get(1).get("semanticOutcome"));
+            assertEquals("publish", checks.get(1).get("disposition"));
+            assertEquals("published-unverified", checks.get(1).get("outcome"));
+            assertEquals(List.of("published", "published-unverified"),
+                    Json.list(report.get("candidateLifecycle")).stream().map(Json::map)
+                            .map(item -> item.get("status")).sorted().toList());
+            assertEquals(2, Json.list(report.get("findings")).size());
+            assertEquals(1, Json.map(report.get("candidateOutcomes")).get("publishedUnverified"));
+            assertEquals("partial", Json.map(Json.list(report.get("segmentCoverage")).getFirst()).get("status"));
+
+            var batchIds = Json.list(batch.get("candidateIds"));
+            var lifecycleIds = Json.list(report.get("candidateLifecycle")).stream().map(Json::map)
+                    .map(item -> item.get("candidateId")).toList();
+            assertEquals(2, new java.util.HashSet<>(batchIds).size());
+            assertEquals(new java.util.HashSet<>(batchIds), new java.util.HashSet<>(lifecycleIds),
+                    Json.write(report.get("candidateLifecycle")));
+            var lifecycleKeys = Json.list(report.get("candidateLifecycle")).stream().map(Json::map)
+                    .map(item -> Json.map(item.get("original")))
+                    .map(item -> item.get("file") + ":" + item.get("line")).toList();
+            var findingKeys = Json.list(report.get("findings")).stream().map(Json::map)
+                    .map(item -> item.get("file") + ":" + item.get("line")).toList();
+            assertEquals(2, new java.util.HashSet<>(lifecycleKeys).size());
+            assertEquals(new java.util.HashSet<>(lifecycleKeys), new java.util.HashSet<>(findingKeys));
         }
     }
 }

@@ -900,27 +900,27 @@ An omitted candidate remains unresolved and will be preserved by the application
             int contextFailures = 0;
             for (int index = 0; index < candidates.size(); index++) {
                 var candidate = Json.map(candidates.get(index));
+                Object candidateId = Json.list(record.get("candidateIds")).get(index);
                 var judgment = judged.get(index);
-                if (judgment == null && recall()) {
-                    supported.add(candidates.get(index));
-                    evidenceChecks.add(unavailableDecision(index, "Missing verifier decision").check());
-                    continue;
-                }
                 if (judgment == null) {
-                    // A missing judgment is a technical failure for this candidate only.
                     incomplete = true;
-                    var item = new LinkedHashMap<String, Object>();
-                    item.put("index", index);
-                    item.put("file", candidate.get("file"));
-                    item.put("line", candidate.get("line"));
-                    item.put("detail", problems.get(index));
-                    incompleteCandidates.add(item);
-                    evidenceChecks.add(unavailableDecision(index, String.valueOf(problems.get(index))).check());
+                    String detail = String.valueOf(problems.getOrDefault(index, "Missing verifier decision"));
+                    incompleteCandidates.add(incompleteCandidate(index, candidate, candidateId, detail));
+                    var unavailable = unavailableDecision(index, detail);
+                    evidenceChecks.add(unavailable.check());
+                    if (recall()) supported.add(candidates.get(index));
                     continue;
                 }
                 var decision = decided.get(index);
                 decisionList.add(decision);
                 evidenceChecks.add(judgment.check());
+                if (judgment.semanticOutcome() == SemanticOutcome.UNAVAILABLE) {
+                    contextFailures++;
+                    incomplete = true;
+                    String detail = String.valueOf(judgment.check().getOrDefault(
+                            "failure", judgment.evidenceStatus()));
+                    incompleteCandidates.add(incompleteCandidate(index, candidate, candidateId, detail));
+                }
                 if (judgment.retained()) supported.add(candidates.get(index));
                 else if (judgment.semanticOutcome() == SemanticOutcome.REFUTED) {
                     var kept = new LinkedHashMap<String, Object>();
@@ -931,10 +931,6 @@ An omitted candidate remains unresolved and will be preserved by the application
                     kept.put("reason", Json.text(decision, "reason"));
                     kept.put("counterEvidence", decision.get("counterEvidence"));
                     refuted.add(kept);
-                } else if (judgment.semanticOutcome() == SemanticOutcome.UNAVAILABLE) {
-                    // Missing pinned context is a technical failure, not a model judgment.
-                    contextFailures++;
-                    incomplete = true;
                 } else {
                     // Like hosted PR reviewers, an unproven candidate is silently withheld; it never blocks.
                     var kept = new LinkedHashMap<String, Object>();
@@ -951,6 +947,7 @@ An omitted candidate remains unresolved and will be preserved by the application
             for (Object value : evidenceChecks)
                 if (SemanticOutcome.SUPPORTED.value().equals(Json.map(value).get("semanticOutcome")))
                     verifiedCandidates++;
+            record.put("contextFailures", contextFailures);
             record.put("status", contextFailures > 0 ? "context-unavailable"
                     : !incompleteCandidates.isEmpty() ? "partially-verified"
                     : verifiedCandidates == candidates.size() ? "supported" : "resolved");
@@ -1229,6 +1226,17 @@ If you cannot establish a verdict with such evidence, return uncertain.
                 "not-assessed", "not-established", failure, false);
     }
 
+    private static Map<String, Object> incompleteCandidate(
+            int index, Map<String, Object> candidate, Object candidateId, String detail) {
+        var item = new LinkedHashMap<String, Object>();
+        item.put("index", index);
+        item.put("candidateId", candidateId);
+        item.put("file", candidate.get("file"));
+        item.put("line", candidate.get("line"));
+        item.put("detail", detail);
+        return item;
+    }
+
     private static Map<String, Object> repairCoordinate(
             Map<String, Object> candidate, Map<String, Map<Integer, String>> selected, int index,
             boolean allowOuterWhitespace) {
@@ -1431,9 +1439,14 @@ If you cannot establish a verdict with such evidence, return uncertain.
         if (status.startsWith("invalid-primary") || batch.containsKey("unrecoveredCandidates"))
             parts.add("Primary candidate evidence remained invalid after one structured retry: "
                     + batch.getOrDefault("primaryFailureDetail", status));
-        if (batch.get("incompleteCandidates") instanceof List<?> missing && !missing.isEmpty())
-            parts.add("Verifier decisions missing or invalid after one retry for " + missing.size()
-                    + " candidate(s): " + Json.map(missing.getFirst()).get("detail"));
+        if (batch.get("incompleteCandidates") instanceof List<?> missing && !missing.isEmpty()) {
+            if (batch.get("contextFailures") instanceof Number failures && failures.intValue() > 0)
+                parts.add("Verifier checks were unavailable for " + missing.size()
+                        + " candidate(s): " + Json.map(missing.getFirst()).get("detail"));
+            else
+                parts.add("Verifier decisions missing or invalid after one retry for " + missing.size()
+                        + " candidate(s): " + Json.map(missing.getFirst()).get("detail"));
+        }
         if (!parts.isEmpty() && (TERMINAL_BATCHES.contains(status) || status.startsWith("invalid-primary")
                 || status.equals("partially-verified")))
             return String.join("; ", parts);
