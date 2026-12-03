@@ -209,6 +209,13 @@ public class GitHubAppCredentialTest {
                             clock);
             writer.token("owner/private");
             assertEquals("write", Json.map(scope.get().get("permissions")).get("pull_requests"));
+            assertFalse(Json.map(scope.get().get("permissions")).containsKey("checks"));
+            var checkWriter = new GitHubApiClient.AppCredential(
+                    URI.create("http://127.0.0.1:" + server.getAddress().getPort() + "/"),
+                    "123", 42, keyPath, "owner/private", true, true, clock);
+            checkWriter.token("owner/private");
+            assertEquals("write", Json.map(scope.get().get("permissions")).get("checks"));
+            assertEquals("read", Json.map(scope.get().get("permissions")).get("contents"));
         } finally {
             server.stop(0);
         }

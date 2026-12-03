@@ -1,0 +1,9 @@
+[
+  {
+    "filename": "src/demo/AdminPolicy.java",
+    "status": "modified",
+    "additions": 0,
+    "deletions": 1,
+    "patch": "@@ -2,1 +2,0 @@\n-    @RequiresRole(\"ADMIN\")"
+  }
+]

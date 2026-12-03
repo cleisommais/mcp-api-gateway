@@ -12,6 +12,7 @@ import com.prreview.platform.github.client.GitHubApiClient;
 
 import java.time.Instant;
 import java.util.HashMap;
+import java.util.List;
 import java.util.Map;
 import java.util.Set;
 import java.util.UUID;
@@ -70,7 +71,9 @@ public final class McpGatewayService implements AutoCloseable {
         return (registration, repository, number) -> {
             var environment = backendEnvironment(registration, System.getenv());
             var source =
-                    new StdioMcpClient(registration.platform(), repository, number, environment);
+                    new StdioMcpClient(registration.platform(), repository, number, environment,
+                            registration.platform().equals("github"), registration.platform().equals("github"),
+                            registration.platform().equals("github"));
             return new Backend() {
                 @Override
                 public void verifyCatalog() {
@@ -81,7 +84,8 @@ public final class McpGatewayService implements AutoCloseable {
                             || !registration.protocol().equals(initialized.protocolVersion())) {
                         throw new SecurityException("Downstream version/protocol changed");
                     }
-                    ReviewToolCatalog.validate(source.catalog());
+                    ReviewToolCatalog.validate(source.catalog(), registration.platform().equals("github"),
+                            registration.platform().equals("github"), registration.platform().equals("github"));
                 }
 
                 @Override
@@ -92,6 +96,31 @@ public final class McpGatewayService implements AutoCloseable {
                 @Override
                 public String fileAtCommit(String sha, String path) throws Exception {
                     return source.fileAtCommit(sha, path);
+                }
+
+                @Override
+                public com.prreview.domain.model.PinnedFileExcerpt excerptAtCommit(
+                        String sha, String path, int line, int radius) throws Exception {
+                    return source.excerptAtCommit(sha, path, line, radius);
+                }
+
+                @Override
+                public com.prreview.domain.model.PinnedLineProof uniqueLineAtCommit(
+                        String sha, String path, int line, int originalLine, String literal, String evidence)
+                        throws Exception {
+                    return source.uniqueLineAtCommit(sha, path, line, originalLine, literal, evidence);
+                }
+
+                @Override
+                public com.prreview.domain.model.PinnedLineMatches findLinesAtCommit(
+                        String sha, String path, List<String> literals) throws Exception {
+                    return source.findLinesAtCommit(sha, path, literals);
+                }
+
+                @Override
+                public com.prreview.domain.model.PinnedTreeMatches searchTreeAtCommit(
+                        String sha, List<String> literals) throws Exception {
+                    return source.searchTreeAtCommit(sha, literals);
                 }
 
                 @Override
@@ -138,7 +167,7 @@ public final class McpGatewayService implements AutoCloseable {
         try {
             if (!config.principal().equals(principal))
                 throw new SecurityException("Unknown workload identity");
-            var schema = ReviewToolCatalog.schemas().get(tool);
+            var schema = ReviewToolCatalog.schemas(Set.of("github", "gitlab", "bitbucket"), true, true, true).get(tool);
             if (schema == null) throw new SecurityException("Tool is not approved");
             if (!arguments.keySet().equals(Json.map(schema.get("properties")).keySet()))
                 throw new SecurityException("Unexpected or missing arguments");
@@ -180,9 +209,13 @@ public final class McpGatewayService implements AutoCloseable {
                     throw new SecurityException("Job resource scope mismatch");
                 }
                 sha = job.snapshot().headSha();
-                if (!operation.equals("get_change_snapshot")
-                        && !sha.equals(Json.text(arguments, "sha"))) {
-                    throw new SecurityException("Commit is outside the pinned job scope");
+                if (!operation.equals("get_change_snapshot")) {
+                    String requestedSha = Json.text(arguments, "sha");
+                    boolean allowedBase = operation.equals("get_file_at_commit")
+                            && job.snapshot().baseSha().equals(requestedSha);
+                    if (!sha.equals(requestedSha) && !allowedBase)
+                        throw new SecurityException("Commit is outside the pinned job scope");
+                    sha = requestedSha;
                 }
                 Object result;
                 if (operation.equals("close_review")) {
@@ -214,6 +247,70 @@ public final class McpGatewayService implements AutoCloseable {
                                     String path = Json.text(arguments, "path");
                                     validatePath(path);
                                     yield Map.of("content", job.backend().fileAtCommit(sha, path));
+                                }
+                                case "get_file_excerpt" -> {
+                                    String path = Json.text(arguments, "path");
+                                    validatePath(path);
+                                    if (job.snapshot().files().stream().noneMatch(f ->
+                                            f.path().equals(path) && !"removed".equals(f.status())))
+                                        throw new SecurityException("File outside pinned change");
+                                    int line = boundedInteger(arguments.get("line"), 1, Integer.MAX_VALUE);
+                                    int radius = boundedInteger(arguments.get("radius"), 0, 24);
+                                    var excerpt = job.backend().excerptAtCommit(sha, path, line, radius);
+                                    if (excerpt == null) throw new java.io.IOException("Missing excerpt");
+                                    yield excerpt.checked(sha, path, line, radius);
+                                }
+                                case "check_unique_line" -> {
+                                    String path = Json.text(arguments, "path");
+                                    validatePath(path);
+                                    if (job.snapshot().files().stream().noneMatch(f ->
+                                            f.path().equals(path) && !"removed".equals(f.status())))
+                                        throw new SecurityException("File outside pinned change");
+                                    int line = boundedInteger(arguments.get("line"), 1, Integer.MAX_VALUE);
+                                    int originalLine = boundedInteger(arguments.get("originalLine"), 1, Integer.MAX_VALUE);
+                                    String literal = Json.text(arguments, "literal");
+                                    String evidence = Json.text(arguments, "evidence");
+                                    if (literal.isBlank() || evidence.isBlank()
+                                            || literal.indexOf('\n') >= 0 || literal.indexOf('\r') >= 0
+                                            || evidence.indexOf('\n') >= 0 || evidence.indexOf('\r') >= 0
+                                            || !literal.strip().equals(evidence.strip())
+                                            || Json.write(arguments).getBytes(java.nio.charset.StandardCharsets.UTF_8).length > 120_000
+                                            || literal.getBytes(java.nio.charset.StandardCharsets.UTF_8).length > 16_000
+                                            || evidence.getBytes(java.nio.charset.StandardCharsets.UTF_8).length > 16_000)
+                                        throw new SecurityException("Invalid line proof request");
+                                    var proof = job.backend().uniqueLineAtCommit(
+                                            sha, path, line, originalLine, literal, evidence);
+                                    if (proof == null) throw new java.io.IOException("Missing line proof");
+                                    yield proof.checked(sha, path, line, originalLine);
+                                }
+                                case "find_lines" -> {
+                                    String path = Json.text(arguments, "path");
+                                    validatePath(path);
+                                    if (job.snapshot().files().stream().noneMatch(f ->
+                                            f.path().equals(path) && !"removed".equals(f.status())))
+                                        throw new SecurityException("File outside pinned change");
+                                    List<String> literals;
+                                    try {
+                                        literals = com.prreview.domain.model.PinnedLineMatches.literals(
+                                                arguments.get("literals"));
+                                    } catch (IllegalArgumentException invalid) {
+                                        throw new SecurityException("Invalid line search request");
+                                    }
+                                    var matches = job.backend().findLinesAtCommit(sha, path, literals);
+                                    if (matches == null) throw new java.io.IOException("Missing line search");
+                                    yield matches.checked(sha, path, literals);
+                                }
+                                case "search_tree" -> {
+                                    List<String> literals;
+                                    try {
+                                        literals = com.prreview.domain.model.PinnedLineMatches.literals(
+                                                arguments.get("literals"));
+                                    } catch (IllegalArgumentException invalid) {
+                                        throw new SecurityException("Invalid tree search request");
+                                    }
+                                    var matches = job.backend().searchTreeAtCommit(sha, literals);
+                                    if (matches == null) throw new java.io.IOException("Missing tree search");
+                                    yield matches.checked(sha, literals);
                                 }
                                 default -> throw new SecurityException("Tool is not approved");
                             };
@@ -313,6 +410,13 @@ public final class McpGatewayService implements AutoCloseable {
         for (String part : path.split("/", -1))
             if (Set.of("", ".", "..").contains(part))
                 throw new SecurityException("Path traversal denied");
+    }
+
+    private static int boundedInteger(Object value, int min, int max) {
+        if (!(value instanceof Integer || value instanceof Long)
+                || ((Number) value).longValue() < min || ((Number) value).longValue() > max)
+            throw new SecurityException("Invalid excerpt range");
+        return ((Number) value).intValue();
     }
 
     @Override

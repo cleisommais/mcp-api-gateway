@@ -1,0 +1,7 @@
+{
+  "number": 1,
+  "title": "Array accumulation boundary",
+  "body": "Offline fixture. No remote repository is contacted.",
+  "base": {"sha": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa", "ref": "base", "repo": {"full_name": "offline/phase2-fixtures"}},
+  "head": {"sha": "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb", "ref": "head", "repo": {"full_name": "offline/phase2-fixtures"}}
+}

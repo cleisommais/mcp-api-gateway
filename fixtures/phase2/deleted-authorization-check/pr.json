@@ -1,0 +1,7 @@
+{
+  "number": 4,
+  "title": "Simplify administrative policy",
+  "body": "Offline fixture. No remote repository is contacted.",
+  "base": {"sha": "1111111111111111111111111111111111111111", "ref": "base", "repo": {"full_name": "offline/phase2-fixtures"}},
+  "head": {"sha": "2222222222222222222222222222222222222222", "ref": "head", "repo": {"full_name": "offline/phase2-fixtures"}}
+}

@@ -1,22 +1,16 @@
 {
     "repositories":  [
                          {
-                             "id":  1456683306,
-                             "name":  "cleisommais/pr-test-repo"
+                             "id":  1464170753,
+                             "name":  "cleisommais/management-massage-api-gateway"
                          },
                          {
-                             "id":  1457261925,
-                             "name":  "cleisommais/pr-test-repo-private"
+                             "id":  1464173783,
+                             "name":  "cleisommais/management-massage-service"
                          },
                          {
-                             "id":  1,
-                             "name":  "cleisommais/pr-test-repo",
-                             "platform":  "bitbucket"
-                         },
-                         {
-                             "id":  88936485,
-                             "name":  "cleisommais/pr-test-repo",
-                             "platform":  "gitlab"
+                             "id":  1464169570,
+                             "name":  "cleisommais/management-massage-ui"
                          }
                      ],
     "trustedAssociations":  [

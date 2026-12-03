@@ -3,6 +3,7 @@ package com.prreview.mcpgateway.service;
 import static org.junit.jupiter.api.Assertions.*;
 
 import com.prreview.mcpgateway.McpGatewayApplication;
+import com.prreview.mcp.client.GatewayMcpClient;
 
 import io.modelcontextprotocol.client.McpClient;
 import io.modelcontextprotocol.client.transport.HttpClientStreamableHttpTransport;
@@ -20,6 +21,25 @@ import java.util.Map;
 
 public class McpGatewayHttpTest {
     private static final String SECRET = "test-only-credential-" + "x".repeat(32);
+
+    @Test
+    void clientPassesTheRequestedPinnedBaseAcrossTheMcpBoundary() throws Exception {
+        var backend = new McpGatewayServiceTest.FakeBackend();
+        try (var gateway = new McpGatewayApplication(
+                McpGatewayServiceTest.config(8), SECRET, 0, (s, r, n) -> backend, e -> {});
+             var client = new GatewayMcpClient(
+                     URI.create("http://localhost:" + gateway.port()), SECRET,
+                     McpGatewayServiceTest.REPOSITORY, 1)) {
+            var snapshot = client.snapshot();
+            client.fileAtCommit(snapshot.baseSha(), "src/Example.java");
+            assertEquals(snapshot.baseSha(), backend.lastReadSha);
+            client.fileAtCommit(snapshot.headSha(), "src/Example.java");
+            assertEquals(snapshot.headSha(), backend.lastReadSha);
+            assertThrows(Exception.class,
+                    () -> client.fileAtCommit("c".repeat(40), "src/Example.java"));
+            assertEquals(2, backend.reads);
+        }
+    }
 
     @Test
     void authenticatesHttpAndRoundTripsScopedCallsOverRealMcpTransport() throws Exception {

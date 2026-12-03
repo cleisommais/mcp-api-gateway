@@ -48,7 +48,7 @@ public final class ReadOnlyReviewMcpServer {
                                         arguments -> pinned[0] = source.snapshot()),
                                 tool(
                                         "get_file_at_commit",
-                                        "Read a text file from this PR at its pinned head SHA"
+                                        "Read a text file from this PR at its pinned base or head SHA"
                                                 + " only.",
                                         file,
                                         arguments ->

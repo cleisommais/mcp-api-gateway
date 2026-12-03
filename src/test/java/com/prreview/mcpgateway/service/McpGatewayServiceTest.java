@@ -63,6 +63,7 @@ public class McpGatewayServiceTest {
 
     static final class FakeBackend implements McpGatewayService.Backend {
         int reads, closes, checks;
+        String lastReadSha;
         boolean changed;
         String returnedRepo = REPOSITORY;
 
@@ -80,6 +81,7 @@ public class McpGatewayServiceTest {
         @Override
         public String fileAtCommit(String sha, String path) {
             reads++;
+            lastReadSha = sha;
             return "public class Example {}";
         }
 
@@ -91,6 +93,33 @@ public class McpGatewayServiceTest {
         @Override
         public void close() {
             closes++;
+        }
+    }
+
+    @Test
+    void fileReadsAllowOnlyPinnedBaseAndHeadWhileStateRemainsHeadScoped() throws Exception {
+        var backend = new FakeBackend();
+        try (var service = new McpGatewayService(config(8), (s, r, n) -> backend, e -> {})) {
+            service.invoke("poc-worker", "github.get_change_snapshot", scope(false));
+            var args = scope(true);
+            args.put("path", "src/Example.java");
+            service.invoke("poc-worker", "github.get_file_at_commit", args);
+            assertEquals(SHA, backend.lastReadSha);
+            args.put("sha", "a".repeat(40));
+            service.invoke("poc-worker", "github.get_file_at_commit", args);
+            assertEquals("a".repeat(40), backend.lastReadSha);
+            var baseState = scope(true);
+            baseState.put("sha", "a".repeat(40));
+            assertThrows(SecurityException.class,
+                    () -> service.invoke("poc-worker", "github.get_change_state", baseState));
+            assertThrows(SecurityException.class,
+                    () -> service.invoke("poc-worker", "github.close_review", baseState));
+            args.put("sha", "c".repeat(40));
+            assertThrows(SecurityException.class,
+                    () -> service.invoke("poc-worker", "github.get_file_at_commit", args));
+            assertEquals(2, backend.reads);
+            assertEquals(Map.of("current", true),
+                    service.invoke("poc-worker", "github.get_change_state", scope(true)));
         }
     }
 
@@ -274,6 +303,15 @@ public class McpGatewayServiceTest {
     void validatesRealDownstreamCatalogAndDetectsSchemaChangeWithoutGitHubCalls() throws Exception {
         try (var source = new StdioMcpClient(REPOSITORY, 1)) {
             ReviewToolCatalog.validate(source.catalog());
+            var legacy = new ArrayList<>(source.catalog());
+            for (int i = 0; i < legacy.size(); i++) {
+                var existing = legacy.get(i);
+                if (existing.name().equals("get_file_at_commit"))
+                    legacy.set(i, McpSchema.Tool.builder(existing.name(), existing.inputSchema())
+                            .description("Read a text file from this PR at its pinned head SHA only.")
+                            .build());
+            }
+            assertDoesNotThrow(() -> ReviewToolCatalog.validate(legacy));
             var changed = new ArrayList<>(source.catalog());
             var tool = changed.getFirst();
             changed.set(

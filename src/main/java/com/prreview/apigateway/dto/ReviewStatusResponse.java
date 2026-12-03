@@ -19,4 +19,5 @@ public record ReviewStatusResponse(
         String commentUrl,
         Instant createdAt,
         Instant updatedAt,
-        Map<String, Object> report) {}
+        Map<String, Object> report,
+        Map<String, Object> progress) {}

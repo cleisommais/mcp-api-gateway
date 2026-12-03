@@ -34,6 +34,9 @@ import java.util.function.Consumer;
 public final class McpGatewayApplication implements AutoCloseable {
     private final Tomcat tomcat = new Tomcat();
     private final McpSyncServer server;
+    private final McpSyncServer serverV2;
+    private final McpSyncServer serverV3;
+    private final McpSyncServer serverV4;
     private final McpGatewayService service;
 
     public McpGatewayApplication(
@@ -128,6 +131,76 @@ public final class McpGatewayApplication implements AutoCloseable {
                         .capabilities(McpSchema.ServerCapabilities.builder().tools(false).build())
                         .tools(tools)
                         .build();
+        var transportV2 =
+                HttpServletStreamableServerTransportProvider.builder().mcpEndpoint("/mcp-v2").build();
+        var toolsV2 = new java.util.ArrayList<>(tools);
+        if (config.servers().stream().anyMatch(registration -> registration.platform().equals("github"))) {
+            var schema = ReviewToolCatalog.schemas(java.util.Set.of("github"), true)
+                    .get("github.get_file_excerpt");
+            toolsV2.add(McpServerFeatures.SyncToolSpecification.builder()
+                    .tool(McpSchema.Tool.builder("github.get_file_excerpt", schema)
+                            .description("Scoped read-only review operation: github.get_file_excerpt").build())
+                    .callHandler((exchange, request) -> {
+                        try {
+                            var result = service.invoke(config.principal(), request.name(), request.arguments());
+                            return McpSchema.CallToolResult.builder().structuredContent(result)
+                                    .addTextContent(Json.write(result)).isError(false).build();
+                        } catch (Exception error) {
+                            return McpSchema.CallToolResult.builder().isError(true)
+                                    .addTextContent("Downstream operation failed; inspect gateway audit").build();
+                        }
+                    }).build());
+        }
+        serverV2 = McpServer.sync(transportV2).serverInfo("review-mcp-gateway", "0.4.0")
+                .capabilities(McpSchema.ServerCapabilities.builder().tools(false).build())
+                .tools(toolsV2).build();
+        var transportV3 =
+                HttpServletStreamableServerTransportProvider.builder().mcpEndpoint("/mcp-v3").build();
+        var toolsV3 = new java.util.ArrayList<>(toolsV2);
+        if (config.servers().stream().anyMatch(registration -> registration.platform().equals("github"))) {
+            var schema = ReviewToolCatalog.schemas(java.util.Set.of("github"), true, true)
+                    .get("github.check_unique_line");
+            toolsV3.add(McpServerFeatures.SyncToolSpecification.builder()
+                    .tool(McpSchema.Tool.builder("github.check_unique_line", schema)
+                            .description("Scoped read-only review operation: github.check_unique_line").build())
+                    .callHandler((exchange, request) -> {
+                        try {
+                            var result = service.invoke(config.principal(), request.name(), request.arguments());
+                            return McpSchema.CallToolResult.builder().structuredContent(result)
+                                    .addTextContent(Json.write(result)).isError(false).build();
+                        } catch (Exception error) {
+                            return McpSchema.CallToolResult.builder().isError(true)
+                                    .addTextContent("Downstream operation failed; inspect gateway audit").build();
+                        }
+                    }).build());
+        }
+        serverV3 = McpServer.sync(transportV3).serverInfo("review-mcp-gateway", "0.5.0")
+                .capabilities(McpSchema.ServerCapabilities.builder().tools(false).build())
+                .tools(toolsV3).build();
+        var transportV4 =
+                HttpServletStreamableServerTransportProvider.builder().mcpEndpoint("/mcp-v4").build();
+        var toolsV4 = new java.util.ArrayList<>(toolsV3);
+        if (config.servers().stream().anyMatch(registration -> registration.platform().equals("github"))) {
+            for (String name : java.util.List.of("github.find_lines", "github.search_tree")) {
+                var schema = ReviewToolCatalog.schemas(java.util.Set.of("github"), true, true, true).get(name);
+                toolsV4.add(McpServerFeatures.SyncToolSpecification.builder()
+                        .tool(McpSchema.Tool.builder(name, schema)
+                                .description("Scoped read-only review operation: " + name).build())
+                        .callHandler((exchange, request) -> {
+                            try {
+                                var result = service.invoke(config.principal(), request.name(), request.arguments());
+                                return McpSchema.CallToolResult.builder().structuredContent(result)
+                                        .addTextContent(Json.write(result)).isError(false).build();
+                            } catch (Exception error) {
+                                return McpSchema.CallToolResult.builder().isError(true)
+                                        .addTextContent("Downstream operation failed; inspect gateway audit").build();
+                            }
+                        }).build());
+            }
+        }
+        serverV4 = McpServer.sync(transportV4).serverInfo("review-mcp-gateway", "0.6.0")
+                .capabilities(McpSchema.ServerCapabilities.builder().tools(false).build())
+                .tools(toolsV4).build();
         var directory = Files.createTempDirectory("review-gateway-").toFile();
         tomcat.setBaseDir(directory.getAbsolutePath());
         tomcat.setPort(port);
@@ -169,6 +242,63 @@ public final class McpGatewayApplication implements AutoCloseable {
                         });
         wrapper.setAsyncSupported(true);
         context.addServletMapping("/mcp", "mcp");
+        var wrapperV2 = Tomcat.addServlet(context, "mcp-v2", new HttpServlet() {
+            @Override
+            protected void service(HttpServletRequest request, HttpServletResponse response)
+                    throws ServletException, IOException {
+                String header = request.getHeader("Authorization");
+                boolean valid = header != null && MessageDigest.isEqual(
+                        ("Bearer " + secret).getBytes(StandardCharsets.UTF_8),
+                        header.getBytes(StandardCharsets.UTF_8));
+                if (!valid || request.getHeader("Origin") != null) {
+                    audit.accept(Map.of("principal", "anonymous", "tool", "http",
+                            "decision", "denied", "reason", "authentication-or-origin"));
+                    response.setStatus(valid ? 403 : 401);
+                    return;
+                }
+                transportV2.service((ServletRequest) request, (ServletResponse) response);
+            }
+        });
+        wrapperV2.setAsyncSupported(true);
+        context.addServletMapping("/mcp-v2", "mcp-v2");
+        var wrapperV3 = Tomcat.addServlet(context, "mcp-v3", new HttpServlet() {
+            @Override
+            protected void service(HttpServletRequest request, HttpServletResponse response)
+                    throws ServletException, IOException {
+                String header = request.getHeader("Authorization");
+                boolean valid = header != null && MessageDigest.isEqual(
+                        ("Bearer " + secret).getBytes(StandardCharsets.UTF_8),
+                        header.getBytes(StandardCharsets.UTF_8));
+                if (!valid || request.getHeader("Origin") != null) {
+                    audit.accept(Map.of("principal", "anonymous", "tool", "http",
+                            "decision", "denied", "reason", "authentication-or-origin"));
+                    response.setStatus(valid ? 403 : 401);
+                    return;
+                }
+                transportV3.service((ServletRequest) request, (ServletResponse) response);
+            }
+        });
+        wrapperV3.setAsyncSupported(true);
+        context.addServletMapping("/mcp-v3", "mcp-v3");
+        var wrapperV4 = Tomcat.addServlet(context, "mcp-v4", new HttpServlet() {
+            @Override
+            protected void service(HttpServletRequest request, HttpServletResponse response)
+                    throws ServletException, IOException {
+                String header = request.getHeader("Authorization");
+                boolean valid = header != null && MessageDigest.isEqual(
+                        ("Bearer " + secret).getBytes(StandardCharsets.UTF_8),
+                        header.getBytes(StandardCharsets.UTF_8));
+                if (!valid || request.getHeader("Origin") != null) {
+                    audit.accept(Map.of("principal", "anonymous", "tool", "http",
+                            "decision", "denied", "reason", "authentication-or-origin"));
+                    response.setStatus(valid ? 403 : 401);
+                    return;
+                }
+                transportV4.service((ServletRequest) request, (ServletResponse) response);
+            }
+        });
+        wrapperV4.setAsyncSupported(true);
+        context.addServletMapping("/mcp-v4", "mcp-v4");
         Tomcat.addServlet(
                 context,
                 "health",
@@ -190,6 +320,9 @@ public final class McpGatewayApplication implements AutoCloseable {
 
     @Override
     public void close() {
+        serverV2.closeGracefully();
+        serverV3.closeGracefully();
+        serverV4.closeGracefully();
         server.closeGracefully();
         service.close();
         try {

@@ -1,0 +1,7 @@
+{
+  "number": 2,
+  "title": "Add catalog-backed checkout",
+  "body": "Offline fixture. No remote repository is contacted.",
+  "base": {"sha": "cccccccccccccccccccccccccccccccccccccccc", "ref": "base", "repo": {"full_name": "offline/phase2-fixtures"}},
+  "head": {"sha": "dddddddddddddddddddddddddddddddddddddddd", "ref": "head", "repo": {"full_name": "offline/phase2-fixtures"}}
+}

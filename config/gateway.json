@@ -3,6 +3,19 @@
     "maxOpenJobs":  8,
     "servers":  [
                     {
+                        "id": "management-github-app",
+                        "transport": "stdio",
+                        "mainClass": "com.prreview.mcp.server.github.GitHubMcpServer",
+                        "version": "0.2.0",
+                        "protocol": "2025-11-25",
+                        "repositories": [
+                            "cleisommais/management-massage-api-gateway",
+                            "cleisommais/management-massage-service",
+                            "cleisommais/management-massage-ui"
+                        ],
+                        "credentialMode": "app"
+                    },
+                    {
                         "id":  "public-github",
                         "transport":  "stdio",
                         "mainClass":  "com.prreview.mcp.server.github.GitHubMcpServer",

@@ -1,0 +1,48 @@
+{
+  "info": {
+    "name": "Local PR Reviews",
+    "description": "Manual GitHub reviews using the local Ollama worker. Set apiToken from secrets/api-token and prNumber before sending. Reviews publish a summary comment to the PR.",
+    "schema": "https://schema.getpostman.com/json/collection/v2.1.0/collection.json"
+  },
+  "auth": {"type": "bearer", "bearer": [{"key": "token", "value": "{{apiToken}}", "type": "string"}]},
+  "variable": [
+    {"key": "baseUrl", "value": "http://localhost:18081"},
+    {"key": "apiToken", "value": ""},
+    {"key": "prNumber", "value": "1"},
+    {"key": "jobId", "value": ""}
+  ],
+  "item": [
+    {
+      "name": "Health",
+      "request": {"method": "GET", "auth": {"type": "noauth"}, "url": "{{baseUrl}}/health"}
+    },
+    {
+      "name": "Review API gateway",
+      "request": {
+        "method": "POST", "url": "{{baseUrl}}/api/reviews",
+        "header": [{"key": "Content-Type", "value": "application/json"}],
+        "body": {"mode": "raw", "raw": "{\n  \"platform\": \"github\",\n  \"repository\": \"cleisommais/management-massage-api-gateway\",\n  \"number\": {{prNumber}}\n}", "options": {"raw": {"language": "json"}}}
+      },
+      "event": [{"listen": "test", "script": {"type": "text/javascript", "exec": ["if ([200, 202].includes(pm.response.code)) pm.collectionVariables.set('jobId', pm.response.json().jobId);"]}}]
+    },
+    {
+      "name": "Review service",
+      "request": {
+        "method": "POST", "url": "{{baseUrl}}/api/reviews",
+        "header": [{"key": "Content-Type", "value": "application/json"}],
+        "body": {"mode": "raw", "raw": "{\n  \"platform\": \"github\",\n  \"repository\": \"cleisommais/management-massage-service\",\n  \"number\": {{prNumber}}\n}", "options": {"raw": {"language": "json"}}}
+      },
+      "event": [{"listen": "test", "script": {"type": "text/javascript", "exec": ["if ([200, 202].includes(pm.response.code)) pm.collectionVariables.set('jobId', pm.response.json().jobId);"]}}]
+    },
+    {
+      "name": "Review UI",
+      "request": {
+        "method": "POST", "url": "{{baseUrl}}/api/reviews",
+        "header": [{"key": "Content-Type", "value": "application/json"}],
+        "body": {"mode": "raw", "raw": "{\n  \"platform\": \"github\",\n  \"repository\": \"cleisommais/management-massage-ui\",\n  \"number\": {{prNumber}}\n}", "options": {"raw": {"language": "json"}}}
+      },
+      "event": [{"listen": "test", "script": {"type": "text/javascript", "exec": ["if ([200, 202].includes(pm.response.code)) pm.collectionVariables.set('jobId', pm.response.json().jobId);"]}}]
+    },
+    {"name": "Review status and report", "request": {"method": "GET", "url": "{{baseUrl}}/api/reviews/{{jobId}}"}}
+  ]
+}

@@ -120,14 +120,16 @@ public final class GitLabChangeSource implements ChangeSource {
 
     @Override
     public String fileAtCommit(String sha, String path) throws Exception {
-        if (pinned == null || !pinned.headSha().equals(sha))
-            throw new IllegalArgumentException("File reads require the pinned head SHA");
+        if (pinned == null || !(pinned.headSha().equals(sha) || pinned.baseSha().equals(sha)))
+            throw new IllegalArgumentException("File reads require a pinned base or head SHA");
+        String project = pinned.headSha().equals(sha)
+                ? pinned.headRepository() : Long.toString(id(pinnedMetadata, "project_id"));
         GitLabApiClient.validatePath(path);
         var file =
                 Json.map(
                         access.get(
                                 "projects/"
-                                        + pinned.headRepository()
+                                        + project
                                         + "/repository/files/"
                                         + GitLabApiClient.encode(path)
                                         + "?ref="

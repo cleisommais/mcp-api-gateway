@@ -1,0 +1,44 @@
+{
+  "schemaVersion": 1,
+  "purpose": "Small local-only semantic review smoke corpus; model results require human causal adjudication.",
+  "partitions": {
+    "tuning": ["single-array-boundary", "cross-file-price-units", "clean-positive-count"],
+    "holdout": ["deleted-authorization-check"]
+  },
+  "cases": [
+    {
+      "caseId": "single-array-boundary",
+      "partition": "tuning",
+      "expectedDefectIds": ["ARRAY-BOUNDARY-1"],
+      "fixtureDirectory": "single-array-boundary",
+      "causalOracle": "A loop using <= reads one element past the end for every non-empty array.",
+      "changedPaths": ["src/demo/ArrayTotals.java"]
+    },
+    {
+      "caseId": "cross-file-price-units",
+      "partition": "tuning",
+      "expectedDefectIds": ["PRICE-UNITS-1"],
+      "fixtureDirectory": "cross-file-price-units",
+      "causalOracle": "The catalog returns cents, but the controller multiplies the amount as if it were dollars.",
+      "changedPaths": ["src/demo/PriceCatalog.java", "src/demo/CheckoutController.java"]
+    },
+    {
+      "caseId": "clean-positive-count",
+      "partition": "tuning",
+      "expectedDefectIds": [],
+      "fixtureDirectory": "clean-positive-count",
+      "causalOracle": "The added positive-count helper handles empty and non-empty arrays.",
+      "changedPaths": ["src/demo/ArrayTotals.java"]
+    },
+    {
+      "caseId": "deleted-authorization-check",
+      "partition": "holdout",
+      "expectedDefectIds": ["AUTH-CHECK-DELETION-1"],
+      "fixtureDirectory": "deleted-authorization-check",
+      "causalOracle": "Removing the role guard allows a non-administrator to reach the administrative mutation.",
+      "changedPaths": ["src/demo/AdminPolicy.java"],
+      "evidenceSide": "base"
+    }
+  ],
+  "adjudication": "Match findings to defect IDs by trigger, execution path and effect. Keep candidate identities and lifecycle outcomes; do not score exact wording or infer success from mock responses."
+}
